@@ -1,0 +1,1151 @@
+// Recursive descent parser for JavaScript
+
+use crate::ast::*;
+use crate::lexer::Token;
+
+/// Maximum parser expression nesting depth. Measured on an 8MB-stack thread
+/// (debug build, js/tests/stack_probe.rs): paren nesting `((((1))))`
+/// overflows the native stack at ~410 levels — the grammar chain
+/// parse_expression → parse_conditional → parse_or → … → parse_primary costs
+/// ~20 KB of stack per paren level. PARSER_EXPR_STACK_COST (21KB) charges the
+/// single stack budget (STACK_BUDGET = 7MB) per level, so the budget fires at
+/// ~333 parens — before the cap (350) and well before native death (~410).
+/// CodeQC round 3 ERROR: the interpreter's old max_expr_depth=2_000 was
+/// unreachable — native overflow killed the process first (SIGABRT).
+pub const MAX_PARSE_EXPR_DEPTH: u32 = 350;
+
+/// Maximum parser block nesting depth. Measured on an 8MB-stack thread
+/// (debug build): `{{{...}}}` survives 9_000 levels — parser block frames are
+/// cheap (~0.8 KB per level via parse_block → parse_statement → parse_block),
+/// unlike the ~5 KB eval-side block frames. PARSER_BLOCK_STACK_COST (1.2KB)
+/// keeps 1_200 * cost = 1.4MB far under the budget, so the cap stays the
+/// effective guard for pure block nesting; the budget catches block+paren
+/// composition (1_100 blocks + ~380 parens kills the parser natively).
+pub const MAX_PARSE_BLOCK_DEPTH: u32 = 1_200;
+
+pub struct Parser {
+    tokens: Vec<Token>,
+    pos: usize,
+    parse_count: usize,
+    /// Nested expression parse depth: incremented per parse_expression
+    /// re-entry, so each paren / call-arg / ternary nesting level adds one.
+    parse_depth: u32,
+    /// Nested block parse depth (parse_block re-entry).
+    block_depth: u32,
+    /// Estimated native stack bytes consumed by parser recursion (CodeQC
+    /// round 5 ERROR B: per-family caps do not compose — blocks + parens add
+    /// up and overflowed the engine worker natively). Charged against
+    /// STACK_BUDGET like the interpreter's accumulator; the parser runs on
+    /// the same worker thread, so it shares the same budget.
+    stack_bytes: usize,
+}
+
+impl Parser {
+    pub fn new(tokens: Vec<Token>) -> Self {
+        Parser { tokens, pos: 0, parse_count: 0, parse_depth: 0, block_depth: 0, stack_bytes: 0 }
+    }
+
+    /// Charge `cost` bytes of estimated native stack against STACK_BUDGET.
+    /// Panics catchably (JsEngine::evaluate wraps parsing in catch_unwind)
+    /// when parser recursion exceeds the single budget.
+    #[inline]
+    fn push_stack(&mut self, cost: usize) {
+        self.stack_bytes += cost;
+        if self.stack_bytes > crate::interpreter::STACK_BUDGET {
+            panic!(
+                "JS parser stack budget exceeded ({} bytes of {} — nested families add up)",
+                self.stack_bytes, crate::interpreter::STACK_BUDGET
+            );
+        }
+    }
+
+    #[inline]
+    fn pop_stack(&mut self, cost: usize) {
+        self.stack_bytes = self.stack_bytes.saturating_sub(cost);
+    }
+
+    pub fn parse(&mut self) -> Vec<Stmt> {
+        let mut stmts = Vec::new();
+        while self.peek().map_or(false, |t| *t != Token::Eof) {
+            let pos_before = self.pos;
+            stmts.push(self.parse_statement());
+            // If parse_statement didn't advance the position, we'd loop forever
+            // Advance one token to skip the unrecognized token
+            if self.pos == pos_before {
+                if let Some(tok) = self.peek().cloned() {
+                    if tok != Token::Eof { self.advance(); }
+                }
+            }
+        }
+        stmts
+    }
+
+    fn peek(&self) -> Option<&Token> {
+        self.tokens.get(self.pos)
+    }
+
+    fn advance(&mut self) -> Token {
+        let tok = self.tokens[self.pos].clone();
+        self.pos += 1;
+        tok
+    }
+
+    fn expect(&mut self, t: Token) -> bool {
+        if self.peek().map_or(false, |tk| *tk == t) {
+            self.advance();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parse_statement(&mut self) -> Stmt {
+        // CodeQC round 6 ERROR B-1: universal statement parse choke point.
+        // EVERY statement level charges PARSER_STMT_STACK_COST, so unbraced
+        // nesting (`if(1) if(1) ... var z=1;`) — parse_statement → parse_if →
+        // parse_statement_block → parse_statement — adds up against the
+        // budget instead of escaping it. Measured 1.15KB/level, native death
+        // ~6500; 1500 fires at ~4666 levels (~28% margin).
+        self.push_stack(crate::interpreter::PARSER_STMT_STACK_COST);
+        let stmt = self.parse_statement_inner();
+        self.pop_stack(crate::interpreter::PARSER_STMT_STACK_COST);
+        stmt
+    }
+
+    fn parse_statement_inner(&mut self) -> Stmt {
+        match self.peek() {
+            None => Stmt::Expr(Expr::NilLit),
+            Some(Token::Let | Token::Var | Token::Const) => self.parse_declaration(),
+            Some(Token::If) => self.parse_if(),
+            Some(Token::While) => self.parse_while(),
+            Some(Token::For) => self.parse_for(),
+            Some(Token::Try) => self.parse_try(),
+            Some(Token::Break) => { self.advance(); Stmt::Break }
+            Some(Token::Continue) => { self.advance(); Stmt::Continue }
+            Some(Token::Return) => self.parse_return(),
+            Some(Token::Function) => self.parse_func_def(),
+            Some(Token::LBrace) => self.parse_block(),
+            Some(Token::Semicolon) => { self.advance(); Stmt::Expr(Expr::NilLit) }
+            _ => Stmt::Expr(self.parse_expression()),
+        }
+    }
+
+    fn parse_block(&mut self) -> Stmt {
+        self.block_depth += 1;
+        if self.block_depth > MAX_PARSE_BLOCK_DEPTH {
+            self.block_depth -= 1;
+            panic!("JS block nesting too deep ({} levels)", MAX_PARSE_BLOCK_DEPTH);
+        }
+        // Charge the measured parser block frame cost (~0.8KB) against the
+        // single stack budget after the cap check; block+paren composition
+        // trips the budget instead of the native stack.
+        self.push_stack(crate::interpreter::PARSER_BLOCK_STACK_COST);
+        self.advance(); // {
+        let mut stmts = Vec::new();
+        while !self.expect(Token::RBrace) && self.peek().map_or(false, |t| *t != Token::Eof) {
+            let pos_before = self.pos;
+            stmts.push(self.parse_statement());
+            // If parse_statement didn't advance, skip one token to avoid infinite loop
+            if self.pos == pos_before {
+                if let Some(tok) = self.peek().cloned() {
+                    if tok != Token::RBrace && tok != Token::Eof { self.advance(); }
+                }
+            }
+        }
+        self.pop_stack(crate::interpreter::PARSER_BLOCK_STACK_COST);
+        self.block_depth -= 1;
+        Stmt::Block(stmts)
+    }
+
+    fn parse_declaration(&mut self) -> Stmt {
+        self.advance(); // let/var/const
+        let name = match self.advance() {
+            Token::Ident(s) => s,
+            _ => String::new(),
+        };
+
+        if self.expect(Token::Eq) {
+            let init = Some(self.parse_expression());
+            self.expect(Token::Semicolon);
+            Stmt::Decl { name, init }
+        } else {
+            self.expect(Token::Semicolon);
+            Stmt::Decl { name, init: None }
+        }
+    }
+
+    fn parse_if(&mut self) -> Stmt {
+        self.advance(); // if
+        self.expect(Token::LParen);
+        let cond = self.parse_expression();
+        self.expect(Token::RParen);
+        let then_body = self.parse_statement_block();
+        let else_body = if self.expect(Token::Else) {
+            Some(self.parse_statement_block())
+        } else {
+            None
+        };
+        Stmt::If { cond, then_body, else_body }
+    }
+
+    fn parse_try(&mut self) -> Stmt {
+        self.advance(); // try
+        let try_body = self.parse_statement_block();
+
+        let _catch_var = if self.expect(Token::Catch) {
+            // Parse optional catch variable: catch(e) or catch
+            let _var = if self.expect(Token::LParen) {
+                let ident = if self.peek().map_or(false, |t| matches!(t, Token::Ident(_))) {
+                    let ident = match self.advance() {
+                        Token::Ident(s) => s,
+                        _ => String::new(),
+                    };
+                    self.expect(Token::RParen);
+                    Some(ident)
+                } else {
+                    self.expect(Token::RParen);
+                    None
+                };
+                let catch_body = self.parse_statement_block();
+                // Check for finally
+                let finally_body = if self.expect(Token::Finally) {
+                    self.parse_statement_block()
+                } else {
+                    vec![]
+                };
+                return Stmt::Try {
+                    try_body,
+                    catch_var: ident,
+                    catch_body,
+                    finally_body,
+                };
+            } else {
+                // catch without parens — unlikely but handle it
+                let catch_body = self.parse_statement_block();
+                let finally_body = if self.expect(Token::Finally) {
+                    self.parse_statement_block()
+                } else {
+                    vec![]
+                };
+                return Stmt::Try {
+                    try_body,
+                    catch_var: None,
+                    catch_body,
+                    finally_body,
+                };
+            };
+        } else {
+            // No catch clause — check for finally
+            let finally_body = if self.expect(Token::Finally) {
+                self.parse_statement_block()
+            } else {
+                vec![]
+            };
+            return Stmt::Try {
+                try_body,
+                catch_var: None,
+                catch_body: vec![],
+                finally_body,
+            };
+        };
+    }
+
+    fn parse_while(&mut self) -> Stmt {
+        self.advance(); // while
+        self.expect(Token::LParen);
+        let cond = self.parse_expression();
+        self.expect(Token::RParen);
+        let body = self.parse_statement_block();
+        Stmt::While { cond, body }
+    }
+
+    fn parse_for(&mut self) -> Stmt {
+        self.advance(); // for
+        self.expect(Token::LParen);
+
+        let (init, cond, step) = if self.peek().map_or(false, |t| matches!(t, Token::Let | Token::Var)) {
+            let init_stmt = self.parse_declaration();
+            let cond = if !self.peek().map_or(true, |t| *t == Token::Semicolon) {
+                Some(self.parse_expression())
+            } else { None };
+            self.expect(Token::Semicolon);
+            let step = if !self.peek().map_or(true, |t| *t == Token::Semicolon) {
+                Some(Box::new(self.parse_expression()))
+            } else {
+                self.expect(Token::Semicolon);
+                None
+            };
+            (Some(Box::new(init_stmt)), cond, step)
+        } else {
+            let init = if !self.peek().map_or(true, |t| *t == Token::Semicolon) {
+                Some(Box::new(Stmt::Expr(self.parse_expression())))
+            } else { None };
+            self.expect(Token::Semicolon);
+            let cond = if !self.peek().map_or(true, |t| *t == Token::Semicolon) {
+                Some(self.parse_expression())
+            } else { None };
+            self.expect(Token::Semicolon);
+            let step = if !self.peek().map_or(true, |t| *t == Token::RParen) {
+                Some(Box::new(self.parse_expression()))
+            } else { None };
+            (init, cond, step)
+        };
+
+        self.expect(Token::RParen);
+        let body = self.parse_statement_block();
+        Stmt::For { init, cond, step, body }
+    }
+
+    fn parse_return(&mut self) -> Stmt {
+        self.advance();
+        let expr = if !self.peek().map_or(true, |t| *t == Token::Semicolon) {
+            Some(self.parse_expression())
+        } else { None };
+        self.expect(Token::Semicolon);
+        Stmt::Return(expr)
+    }
+
+    fn parse_func_def(&mut self) -> Stmt {
+        self.advance(); // function
+        let name = if self.peek().map_or(false, |t| matches!(t, Token::Ident(_))) {
+            let s = self.advance();
+            match s { Token::Ident(s) => s, _ => String::new() }
+        } else { String::new() };
+
+        self.expect(Token::LParen);
+        let mut params = Vec::new();
+        if !self.peek().map_or(false, |t| *t == Token::RParen) {
+            params.push(if let Token::Ident(s) = self.advance() { s } else { String::new() });
+            while self.expect(Token::Comma) {
+                params.push(if let Token::Ident(s) = self.advance() { s } else { String::new() });
+            }
+        }
+        self.expect(Token::RParen);
+
+        let body = self.parse_statement_block();
+        Stmt::FuncDef { name, params, body }
+    }
+
+    fn parse_statement_block(&mut self) -> Vec<Stmt> {
+        if self.peek().map_or(false, |t| *t == Token::LBrace) {
+            match self.parse_block() {
+                Stmt::Block(stmts) => stmts,
+                other => vec![other],
+            }
+        } else {
+            vec![self.parse_statement()]
+        }
+    }
+
+    // --- Expression parsing (precedence climbing) ---
+
+    fn parse_expression(&mut self) -> Expr {
+        self.parse_depth += 1;
+        if self.parse_depth > MAX_PARSE_EXPR_DEPTH {
+            self.parse_depth -= 1;
+            panic!("JS expression nesting too deep ({} levels)", MAX_PARSE_EXPR_DEPTH);
+        }
+        // Charge the measured paren/grammar-chain cost (~20KB per level)
+        // against the single stack budget after the cap check.
+        self.push_stack(crate::interpreter::PARSER_EXPR_STACK_COST);
+        let result = self.parse_expression_inner();
+        self.pop_stack(crate::interpreter::PARSER_EXPR_STACK_COST);
+        self.parse_depth -= 1;
+        result
+    }
+
+    fn parse_expression_inner(&mut self) -> Expr {
+        let left = self.parse_conditional();
+        
+        // Handle compound assignment operators
+        if let Some(op) = self.peek().cloned() {
+            let compound_op = match op {
+                Token::AddAssign => BinOpKind::Add,
+                Token::SubAssign => BinOpKind::Sub,
+                Token::MulAssign => BinOpKind::Mul,
+                Token::DivAssign => BinOpKind::Div,
+                Token::ModAssign => BinOpKind::Mod,
+                _ => BinOpKind::Add, // not a compound op
+            };
+            if compound_op != BinOpKind::Add || matches!(op, Token::AddAssign) {
+                if matches!(op, Token::AddAssign | Token::SubAssign | Token::MulAssign | Token::DivAssign | Token::ModAssign) {
+                    self.advance();
+                    let name = match &left {
+                        Expr::Var(n) => n.clone(),
+                        _ => String::new(),
+                    };
+                    let right = self.parse_expression();
+                    return match compound_op {
+                        BinOpKind::Add => Expr::AddAssign(name, Box::new(right)),
+                        BinOpKind::Sub => Expr::SubAssign(name, Box::new(right)),
+                        BinOpKind::Mul => Expr::MulAssign(name, Box::new(right)),
+                        BinOpKind::Div => Expr::DivAssign(name, Box::new(right)),
+                        BinOpKind::Mod => Expr::ModAssign(name, Box::new(right)),
+                        _ => left,
+                    };
+                }
+            }
+        }
+        
+        // Handle simple assignment (x = value or arr[i] = value or obj.prop = value)
+        if self.peek().map_or(false, |t| *t == Token::Eq) {
+            self.advance(); // consume '='
+            let right = self.parse_expression();
+            return match left {
+                Expr::Var(name) => Expr::Assign(name, Box::new(right)),
+                Expr::Index { obj, index } => {
+                    Expr::IndexAssign { obj, index, value: Box::new(right) }
+                }
+                Expr::PropAccess { obj, prop } => {
+                    Expr::PropAssign {
+                        obj,
+                        prop,
+                        value: Box::new(right),
+                    }
+                }
+                _ => left,
+            };
+        }
+
+        // Handle postfix increment/decrement
+        if self.peek().map_or(false, |t| *t == Token::PlusPlus) {
+            self.advance();
+            return Expr::PostInc(Box::new(left));
+        }
+        if self.peek().map_or(false, |t| *t == Token::MinusMinus) {
+            self.advance();
+            return Expr::PostDec(Box::new(left));
+        }
+        
+        left
+    }
+
+    /// Conditional (ternary): `cond ? then : else`. Sits between assignment
+    /// and logical-or in precedence. Without this, a `?` in expression or
+    /// object-value position stopped every grammar level without advancing,
+    /// and the enclosing loops spun parse_primary until the runaway guard
+    /// fired (CodeQC ERROR 1, the Amazon parser freeze).
+    fn parse_conditional(&mut self) -> Expr {
+        let mut left = self.parse_or();
+        if self.peek().map_or(false, |t| *t == Token::Question) {
+            self.advance(); // consume '?'
+            let then_expr = self.parse_expression();
+            self.expect(Token::Colon);
+            let else_expr = self.parse_expression();
+            left = Expr::Ternary {
+                cond: Box::new(left),
+                then_expr: Box::new(then_expr),
+                else_expr: Box::new(else_expr),
+            };
+        }
+        left
+    }
+
+    /// Parenthesized expression sequence: `expr (, expr)*`. Commas are only
+    /// meaningful inside parens. Amazon's `c.ue && (ue.uels = h, c.ue.attach
+    /// && c.ue.attach("load", k))` used to stop at the comma: expect(RParen)
+    /// failed, the post-comma part leaked out as a stray statement, and
+    /// `c.ue.attach` on undefined `c.ue` panicked — killing that script and
+    /// (via execute_scripts' break) every script after it.
+    fn parse_paren_sequence(&mut self) -> Expr {
+        let mut inner = self.parse_expression();
+        while self.expect(Token::Comma) {
+            let next = self.parse_expression();
+            inner = Expr::Seq(vec![inner, next]);
+        }
+        inner
+    }
+
+    fn parse_or(&mut self) -> Expr {
+        let mut left = self.parse_and();
+        while self.peek().map_or(false, |t| *t == Token::Or) {
+            self.advance();
+            let right = self.parse_and();
+            left = Expr::BinOp { op: BinOpKind::Or, left: Box::new(left), right: Box::new(right) };
+        }
+        left
+    }
+
+    fn parse_and(&mut self) -> Expr {
+        let mut left = self.parse_equality();
+        while self.peek().map_or(false, |t| *t == Token::And) {
+            self.advance();
+            let right = self.parse_equality();
+            left = Expr::BinOp { op: BinOpKind::And, left: Box::new(left), right: Box::new(right) };
+        }
+        left
+    }
+
+    fn parse_equality(&mut self) -> Expr {
+        let mut left = self.parse_comparison();
+        loop {
+            let op = match self.peek() {
+                Some(Token::EqEqEq) => BinOpKind::Eq,
+                Some(Token::EqEq) => BinOpKind::Eq,
+                Some(Token::NeEqEq) => BinOpKind::Neq,
+                Some(Token::NeEq) => BinOpKind::Neq,
+                _ => break,
+            };
+            self.advance();
+            let right = self.parse_comparison();
+            left = Expr::BinOp { op, left: Box::new(left), right: Box::new(right) };
+        }
+        left
+    }
+
+    fn parse_comparison(&mut self) -> Expr {
+        let mut left = self.parse_addition();
+        loop {
+            let op = match self.peek() {
+                Some(Token::Lt) => BinOpKind::Lt,
+                Some(Token::Gt) => BinOpKind::Gt,
+                Some(Token::LtEq) => BinOpKind::Le,
+                Some(Token::GtEq) => BinOpKind::Ge,
+                _ => break,
+            };
+            self.advance();
+            let right = self.parse_addition();
+            left = Expr::BinOp { op, left: Box::new(left), right: Box::new(right) };
+        }
+        left
+    }
+
+    fn parse_addition(&mut self) -> Expr {
+        let mut left = self.parse_multiplication();
+        loop {
+            let op = match self.peek() {
+                Some(Token::Plus) => BinOpKind::Add,
+                Some(Token::Minus) => BinOpKind::Sub,
+                _ => break,
+            };
+            self.advance();
+            let right = self.parse_multiplication();
+            left = Expr::BinOp { op, left: Box::new(left), right: Box::new(right) };
+        }
+        left
+    }
+
+    fn parse_multiplication(&mut self) -> Expr {
+        let mut left = self.parse_unary();
+        loop {
+            let op = match self.peek() {
+                Some(Token::Star) => BinOpKind::Mul,
+                Some(Token::Slash) => BinOpKind::Div,
+                Some(Token::Percent) => BinOpKind::Mod,
+                _ => break,
+            };
+            self.advance();
+            let right = self.parse_unary();
+            left = Expr::BinOp { op, left: Box::new(left), right: Box::new(right) };
+        }
+        left
+    }
+
+    fn parse_unary(&mut self) -> Expr {
+        if self.peek().map_or(false, |t| *t == Token::Minus) {
+            self.advance();
+            let expr = self.parse_unary();
+            return Expr::UnaryOp { op: UnaryOpKind::Neg, expr: Box::new(expr) };
+        }
+        if self.peek().map_or(false, |t| *t == Token::Not) {
+            self.advance();
+            let expr = self.parse_unary();
+            return Expr::UnaryOp { op: UnaryOpKind::Not, expr: Box::new(expr) };
+        }
+        if self.peek().map_or(false, |t| *t == Token::Typeof) {
+            self.advance();
+            let expr = self.parse_primary();
+            return Expr::UnaryOp { op: UnaryOpKind::Typeof, expr: Box::new(expr) };
+        }
+        self.parse_primary()
+    }
+
+    fn parse_primary(&mut self) -> Expr {
+        self.parse_count += 1;
+        if self.parse_count > 100000 {
+            panic!("Parser runaway: parse_primary called >100K times, pos={}", self.pos);
+        }
+        
+        let peeked = self.peek().cloned();
+        match peeked {
+            Some(Token::NumLit(s)) => {
+                self.advance();
+                // Check for postfix increment/decrement (3.2++)
+                if self.peek().map_or(false, |t| *t == Token::PlusPlus) {
+                    self.advance();
+                    return Expr::PostInc(Box::new(Expr::NumLit(s.parse().unwrap_or(0.0))));
+                }
+                if self.peek().map_or(false, |t| *t == Token::MinusMinus) {
+                    self.advance();
+                    return Expr::PostDec(Box::new(Expr::NumLit(s.parse().unwrap_or(0.0))));
+                }
+                // Check for member access or call after number literal
+                if self.peek().map_or(false, |t| *t == Token::Dot) {
+                    self.advance();
+                    if let Some(Token::Ident(_prop)) = self.peek() {
+                        let prop_name = self.advance();
+                        match prop_name {
+                            Token::Ident(p) => {
+                                if self.peek().map_or(false, |t| *t == Token::LParen) {
+                                    self.advance();
+                                    let mut args = Vec::new();
+                                    if !self.peek().map_or(false, |t| *t == Token::RParen) {
+                                        args.push(self.parse_expression());
+                                        while self.expect(Token::Comma) {
+                                            args.push(self.parse_expression());
+                                        }
+                                    }
+                                    self.expect(Token::RParen);
+                                    Expr::Call {
+                                        name: format!("{}|{}", s, p),
+                                        args,
+                                    }
+                                } else {
+                                    Expr::PropAccess {
+                                        obj: Box::new(Expr::NumLit(s.parse().unwrap_or(0.0))),
+                                        prop: p,
+                                    }
+                                }
+                            }
+                            _ => Expr::NumLit(s.parse().unwrap_or(0.0))
+                        }
+                    } else { Expr::NumLit(s.parse().unwrap_or(0.0)) }
+                } else {
+                    Expr::NumLit(s.parse().unwrap_or(0.0))
+                }
+            }
+            Some(Token::StrLit(s)) => {
+                self.advance();
+                // Check for member access or call after string literal
+                if self.peek().map_or(false, |t| *t == Token::Dot) {
+                    self.advance();
+                    if let Some(Token::Ident(_prop)) = self.peek() {
+                        let prop_name = self.advance();
+                        match prop_name {
+                            Token::Ident(p) => {
+                                // Check for call after property access
+                                if self.peek().map_or(false, |t| *t == Token::LParen) {
+                                    self.advance();
+                                    let mut args = Vec::new();
+                                    if !self.peek().map_or(false, |t| *t == Token::RParen) {
+                                        args.push(self.parse_expression());
+                                        while self.expect(Token::Comma) {
+                                            args.push(self.parse_expression());
+                                        }
+                                    }
+                                    self.expect(Token::RParen);
+                                    Expr::Call {
+                                        name: format!("{}|{}", s, p),
+                                        args,
+                                    }
+                                } else {
+                                    // Member access on string literal - evaluate later
+                                    Expr::PropAccess {
+                                        obj: Box::new(Expr::StrLit(s.clone())),
+                                        prop: p,
+                                    }
+                                }
+                            }
+                            _ => Expr::StrLit(s.clone())
+                        }
+                    } else { Expr::StrLit(s.clone()) }
+                } else {
+                    Expr::StrLit(s.clone())
+                }
+            }
+            Some(Token::BoolLit(b)) => {
+                self.advance();
+                Expr::BoolLit(b)
+            }
+            Some(Token::Nil) => {
+                self.advance();
+                Expr::NilLit
+            }
+            Some(Token::Ident(s)) => {
+                let name = s.clone();
+                self.advance();
+                // Check for postfix increment/decrement (i++, i--)
+                if self.peek().map_or(false, |t| *t == Token::PlusPlus) {
+                    self.advance();
+                    return Expr::PostInc(Box::new(Expr::Var(name)));
+                }
+                if self.peek().map_or(false, |t| *t == Token::MinusMinus) {
+                    self.advance();
+                    return Expr::PostDec(Box::new(Expr::Var(name)));
+                }
+                // Check for arrow function: name => expr
+                if self.peek().map_or(false, |t| *t == Token::Arrow) {
+                    return self.parse_arrow_func_with_param(name);
+                }
+                // Check for member access, index, or call
+                if self.peek().map_or(false, |t| *t == Token::Dot) {
+                    self.advance();
+                    if let Some(Token::Ident(_prop)) = self.peek() {
+                        let prop_name = self.advance();
+                        match prop_name {
+                            Token::Ident(p) => {
+                                // Check for call after property access (e.g., Math.abs(-5))
+                                if self.peek().map_or(false, |t| *t == Token::LParen) {
+                                    self.advance();
+                                    let mut args = Vec::new();
+                                    if !self.peek().map_or(false, |t| *t == Token::RParen) {
+                                        args.push(self.parse_expression());
+                                        while self.expect(Token::Comma) {
+                                            args.push(self.parse_expression());
+                                        }
+                                    }
+                                    self.expect(Token::RParen);
+                                    let mut expr = Expr::Call {
+                                        name: format!("{}.{}", name, p),
+                                        args,
+                                    };
+                                    // Handle [index] or .prop after call: obj.prop()[i] or obj.prop()[i].prop2
+                                    loop {
+                                        if self.peek().map_or(false, |t| *t == Token::LBracket) {
+                                            self.advance();
+                                            let index = self.parse_expression();
+                                            self.expect(Token::RBracket);
+                                            expr = Expr::Index { obj: Box::new(expr), index: Box::new(index) };
+                                        } else if self.peek().map_or(false, |t| *t == Token::Dot) {
+                                            self.advance();
+                                            if let Some(Token::Ident(prop2)) = self.peek() {
+                                                let prop2 = prop2.clone();
+                                                self.advance();
+                                                let mut next = Expr::PropAccess { obj: Box::new(expr), prop: prop2 };
+                                                // Check for call after this property
+                                                if self.peek().map_or(false, |t| *t == Token::LParen) {
+                                                    self.advance();
+                                                    let mut call_args = Vec::new();
+                                                    if !self.peek().map_or(false, |t| *t == Token::RParen) {
+                                                        call_args.push(self.parse_expression());
+                                                        while self.expect(Token::Comma) {
+                                                            call_args.push(self.parse_expression());
+                                                        }
+                                                    }
+                                                    self.expect(Token::RParen);
+                                                    next = Expr::Apply { func: Box::new(next), args: call_args };
+                                                }
+                                                expr = next;
+                                            } else {
+                                                break;
+                                            }
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                    expr
+                                } else {
+                                    let mut expr = Expr::PropAccess {
+                                        obj: Box::new(Expr::Var(name)),
+                                        prop: p,
+                                    };
+                                    // Handle [index] or chained .prop after property access: obj.prop[i] or obj.prop.prop2
+                                    loop {
+                                        if self.peek().map_or(false, |t| *t == Token::LBracket) {
+                                            self.advance();
+                                            let index = self.parse_expression();
+                                            self.expect(Token::RBracket);
+                                            expr = Expr::Index { obj: Box::new(expr), index: Box::new(index) };
+                                        } else if self.peek().map_or(false, |t| *t == Token::Dot) {
+                                            self.advance();
+                                            if let Some(Token::Ident(prop2)) = self.peek() {
+                                                let prop2 = prop2.clone();
+                                                self.advance();
+                                                let mut next = Expr::PropAccess { obj: Box::new(expr), prop: prop2 };
+                                                // Check for call after this property
+                                                if self.peek().map_or(false, |t| *t == Token::LParen) {
+                                                    self.advance();
+                                                    let mut call_args = Vec::new();
+                                                    if !self.peek().map_or(false, |t| *t == Token::RParen) {
+                                                        call_args.push(self.parse_expression());
+                                                        while self.expect(Token::Comma) {
+                                                            call_args.push(self.parse_expression());
+                                                        }
+                                                    }
+                                                    self.expect(Token::RParen);
+                                                    next = Expr::Apply { func: Box::new(next), args: call_args };
+                                                }
+                                                expr = next;
+                                            } else {
+                                                break;
+                                            }
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                    expr
+                                }
+                            }
+                            _ => Expr::Var(name),
+                        }
+                    } else { Expr::Var(name) }
+                } else if self.peek().map_or(false, |t| *t == Token::LBracket) {
+                    self.advance();
+                    let index = self.parse_expression();
+                    self.expect(Token::RBracket);
+                    Expr::Index { obj: Box::new(Expr::Var(name)), index: Box::new(index) }
+                } else if self.peek().map_or(false, |t| *t == Token::LParen) {
+                    self.advance();
+                    let mut args = Vec::new();
+                    if !self.peek().map_or(false, |t| *t == Token::RParen) {
+                        args.push(self.parse_expression());
+                        while self.expect(Token::Comma) {
+                            args.push(self.parse_expression());
+                        }
+                    }
+                    self.expect(Token::RParen);
+                    let mut expr = Expr::Call { name, args };
+                    // Handle [index] after call: fn()[i]
+                    if self.peek().map_or(false, |t| *t == Token::LBracket) {
+                        self.advance();
+                        let index = self.parse_expression();
+                        self.expect(Token::RBracket);
+                        expr = Expr::Index { obj: Box::new(expr), index: Box::new(index) };
+                    }
+                    expr
+                } else {
+                    Expr::Var(name)
+                }
+            }
+            Some(Token::LBrace) => {
+                self.advance();
+                // Object literal: { key: value, ... }
+                let mut pairs = Vec::new();
+                while !self.expect(Token::RBrace) && self.peek().map_or(false, |t| *t != Token::Eof) {
+                    let pos_before = self.pos;
+                    // Parse key (identifier or string)
+                    let key = match self.peek().cloned() {
+                        Some(Token::Ident(k)) => {
+                            self.advance();
+                            k
+                        }
+                        Some(Token::StrLit(_k)) => {
+                            // Strip quotes
+                            let s = match self.advance() {
+                                Token::StrLit(s) => s,
+                                _ => String::new(),
+                            };
+                            s
+                        }
+                        _ => String::new(),
+                    };
+                    // Expect colon
+                    self.expect(Token::Colon);
+                    // Parse value
+                    let value = self.parse_expression();
+                    pairs.push((key, value));
+                    // Expect comma or end
+                    self.expect(Token::Comma);
+                    // Progress guard (CodeQC ERROR 1): if the iteration
+                    // consumed nothing — a token the grammar stops at without
+                    // advancing, e.g. `?`, `&`, `~`, `^` in value position —
+                    // skip it so the loop cannot spin parse_primary until the
+                    // 100K runaway guard fires. Same pattern as parse_block.
+                    if self.pos == pos_before {
+                        if let Some(tok) = self.peek().cloned() {
+                            if tok != Token::RBrace && tok != Token::Eof { self.advance(); }
+                        }
+                    }
+                }
+                Expr::ObjectLit(pairs)
+            }
+            Some(Token::LParen) => {
+                // Check for parenthesized arrow function: (params) => body
+                // or parenthesized expression: (expression)
+                self.advance(); // consume (
+
+                // Check if this is an arrow function: (ident, ...) => or (ident) =>
+                if self.peek().map_or(false, |t| matches!(t, Token::Ident(_))) {
+                    // Could be: (e) => expr  or  ((e) => expr)
+                    // Peek ahead: get the ident, then check for Arrow
+                    let pos = self.pos;
+                    let first_ident = self.advance();
+                    match first_ident {
+                        Token::Ident(first_name) => {
+                            if self.peek().map_or(false, |t| *t == Token::Arrow) {
+                                // Single-param arrow function: (e) => ...
+                                self.advance(); // consume =>
+                                let arrow = self.parse_arrow_func_with_param(first_name);
+                                // Check for outer closing paren: ((e)=>...)
+                                if self.expect(Token::RParen) {
+                                    // Now check for call/property access after outer paren
+                                    return self.handle_post_paren_call(arrow);
+                                } else {
+                                    // No outer paren — use as-is
+                                    arrow
+                                }
+                            } else {
+                                // Not an arrow — rewind and parse as expression
+                                self.pos = pos;
+                                let inner = self.parse_paren_sequence();
+                                self.expect(Token::RParen);
+                                // After the closing paren, check for call, member access, etc.
+                                if self.peek().map_or(false, |t| *t == Token::LParen) {
+                                    // It's a function call
+                                    self.advance();
+                                    let mut args = Vec::new();
+                                    if !self.peek().map_or(false, |t| *t == Token::RParen) {
+                                        args.push(self.parse_expression());
+                                        while self.expect(Token::Comma) {
+                                            args.push(self.parse_expression());
+                                        }
+                                    }
+                                    self.expect(Token::RParen);
+                                    Expr::Apply { func: Box::new(inner), args }
+                                } else if self.peek().map_or(false, |t| *t == Token::Dot) {
+                                    // Property access on parenthesized expression
+                                    self.advance();
+                                    if let Some(Token::Ident(_prop)) = self.peek() {
+                                        let prop_name = self.advance();
+                                        match prop_name {
+                                            Token::Ident(p) => {
+                                                if self.peek().map_or(false, |t| *t == Token::LParen) {
+                                                    self.advance();
+                                                    let mut args = Vec::new();
+                                                    if !self.peek().map_or(false, |t| *t == Token::RParen) {
+                                                        args.push(self.parse_expression());
+                                                        while self.expect(Token::Comma) {
+                                                            args.push(self.parse_expression());
+                                                        }
+                                                    }
+                                                    self.expect(Token::RParen);
+                                                    Expr::Apply {
+                                                        func: Box::new(Expr::PropAccess { obj: Box::new(inner), prop: p }),
+                                                        args,
+                                                    }
+                                                } else {
+                                                    Expr::PropAccess {
+                                                        obj: Box::new(inner),
+                                                        prop: p,
+                                                    }
+                                                }
+                                            }
+                                            _ => inner,
+                                        }
+                                    } else { inner }
+                                } else {
+                                    inner
+                                }
+                            }
+                        }
+                        _ => {
+                            self.pos = pos;
+                            let inner = self.parse_paren_sequence();
+                            self.expect(Token::RParen);
+                            inner
+                        }
+                    }
+                } else if self.peek().map_or(false, |t| *t == Token::RParen) {
+                    // Empty parens () — not valid JS but handle gracefully
+                    self.advance();
+                    Expr::NilLit
+                } else {
+                    // Regular parenthesized expression
+                    let inner = self.parse_paren_sequence();
+                    self.expect(Token::RParen);
+                    // After the closing paren, check for call, member access, etc.
+                    if self.peek().map_or(false, |t| *t == Token::LParen) {
+                        // It's a function call
+                        self.advance();
+                        let mut args = Vec::new();
+                        if !self.peek().map_or(false, |t| *t == Token::RParen) {
+                            args.push(self.parse_expression());
+                            while self.expect(Token::Comma) {
+                                args.push(self.parse_expression());
+                            }
+                        }
+                        self.expect(Token::RParen);
+                        Expr::Apply { func: Box::new(inner), args }
+                    } else if self.peek().map_or(false, |t| *t == Token::Dot) {
+                        // Property access on parenthesized expression
+                        self.advance();
+                        if let Some(Token::Ident(_prop)) = self.peek() {
+                            let prop_name = self.advance();
+                            match prop_name {
+                                Token::Ident(p) => {
+                                    if self.peek().map_or(false, |t| *t == Token::LParen) {
+                                        self.advance();
+                                        let mut args = Vec::new();
+                                        if !self.peek().map_or(false, |t| *t == Token::RParen) {
+                                            args.push(self.parse_expression());
+                                            while self.expect(Token::Comma) {
+                                                args.push(self.parse_expression());
+                                            }
+                                        }
+                                        self.expect(Token::RParen);
+                                        Expr::Apply {
+                                            func: Box::new(Expr::PropAccess { obj: Box::new(inner), prop: p }),
+                                            args,
+                                        }
+                                    } else {
+                                        Expr::PropAccess {
+                                            obj: Box::new(inner),
+                                            prop: p,
+                                        }
+                                    }
+                                }
+                                _ => inner,
+                            }
+                        } else { inner }
+                    } else {
+                        inner
+                    }
+                }
+            }
+            Some(Token::LBracket) => {
+                self.advance();
+                let mut elems = Vec::new();
+                if !self.peek().map_or(false, |t| *t == Token::RBracket) {
+                    elems.push(self.parse_expression());
+                    while self.expect(Token::Comma) {
+                        elems.push(self.parse_expression());
+                    }
+                }
+                self.expect(Token::RBracket);
+                let mut expr = Expr::Array(elems);
+                // Handle .prop access after array literal
+                if self.peek().map_or(false, |t| *t == Token::Dot) {
+                    self.advance(); // consume Dot
+                    if let Some(Token::Ident(prop)) = self.peek() {
+                        let prop = prop.clone();
+                        self.advance();
+                        if self.peek().map_or(false, |t| *t == Token::LParen) {
+                            // Method call on an array literal: [1,2,3].slice(1).
+                            // Route through the "Array." call convention: the
+                            // receiver array is the first arg, the rest are the
+                            // method's args (what eval_call's "Array." branch
+                            // expects). Without this, `[1,2,3].slice(1)` parsed
+                            // as a bare property access with the call parens
+                            // dangling into the next statement (CodeQC round 3).
+                            self.advance(); // (
+                            let recv = match &expr {
+                                Expr::Array(items) => Expr::Array(items.clone()),
+                                _ => Expr::NilLit,
+                            };
+                            let mut call_args: Vec<Expr> = vec![recv];
+                            if !self.peek().map_or(false, |t| *t == Token::RParen) {
+                                call_args.push(self.parse_expression());
+                                while self.expect(Token::Comma) {
+                                    call_args.push(self.parse_expression());
+                                }
+                            }
+                            self.expect(Token::RParen);
+                            expr = Expr::Call { name: format!("Array.{}", prop), args: call_args };
+                        } else {
+                            expr = Expr::PropAccess { obj: Box::new(expr), prop };
+                        }
+                    }
+                }
+                expr
+            }
+            Some(Token::Function) => {
+                // Function expression: function(name?)(params) { body }
+                // CodeQC WARNING: this used to return a synthetic
+                // Expr::Call("__funcexpr_N") with no args, silently dropping
+                // the body — so `var f = function() { return 1; }; f()`
+                // returned undefined and object values like
+                // `{ randomUUID: function() { return "x"; } }` evaluated to
+                // Nil. Return an ArrowFunc instead: the interpreter evaluates
+                // it to a Closure that eval_call/eval_apply can invoke.
+                self.advance(); // consume 'function'
+
+                // Optional function name (ignored — closures are unnamed here)
+                if let Some(Token::Ident(_)) = self.peek() {
+                    self.advance();
+                }
+
+                self.expect(Token::LParen);
+                let mut params = Vec::new();
+                if !self.peek().map_or(false, |t| *t == Token::RParen) {
+                    params.push(if let Token::Ident(s) = self.advance() { s } else { String::new() });
+                    while self.expect(Token::Comma) {
+                        params.push(if let Token::Ident(s) = self.advance() { s } else { String::new() });
+                    }
+                }
+                self.expect(Token::RParen);
+
+                let body = self.parse_statement_block();
+
+                Expr::ArrowFunc { params, body }
+            }
+            _ => Expr::NilLit
+        }
+    }
+
+    /// Parse an arrow function with a single parameter already consumed.
+    /// The parameter name is in `param`.
+    /// Handles: `param => expr` or `param => { stmts }`
+    fn parse_arrow_func_with_param(&mut self, param: String) -> Expr {
+        self.expect(Token::Arrow); // consume =>
+        
+        // Check if body is a block (stmts) or single expression
+        let body = if self.peek().map_or(false, |t| *t == Token::LBrace) {
+            self.advance();
+            let mut stmts = Vec::new();
+            while !self.expect(Token::RBrace) && self.peek().map_or(false, |t| *t != Token::Eof) {
+                let pos_before = self.pos;
+                stmts.push(self.parse_statement());
+                if self.pos == pos_before {
+                    if let Some(tok) = self.peek().cloned() {
+                        if tok != Token::RBrace && tok != Token::Eof { self.advance(); }
+                    }
+                }
+            }
+            stmts
+        } else {
+            // Single expression body: convert to a Return statement
+            let expr = self.parse_expression();
+            vec![Stmt::Return(Some(expr))]
+        };
+        Expr::ArrowFunc {
+            params: vec![param],
+            body,
+        }
+    }
+
+    /// Handle postfix call/property access after a parenthesized expression or arrow function.
+    /// Checks for `(...)`, `.prop`, or `.prop(...)` and wraps the base expression.
+    fn handle_post_paren_call(&mut self, base: Expr) -> Expr {
+        if self.peek().map_or(false, |t| *t == Token::LParen) {
+            self.advance();
+            let mut args = Vec::new();
+            if !self.peek().map_or(false, |t| *t == Token::RParen) {
+                args.push(self.parse_expression());
+                while self.expect(Token::Comma) {
+                    args.push(self.parse_expression());
+                }
+            }
+            self.expect(Token::RParen);
+            Expr::Apply { func: Box::new(base), args }
+        } else if self.peek().map_or(false, |t| *t == Token::Dot) {
+            self.advance();
+            if let Some(Token::Ident(_prop)) = self.peek() {
+                let prop_name = self.advance();
+                match prop_name {
+                    Token::Ident(p) => {
+                        if self.peek().map_or(false, |t| *t == Token::LParen) {
+                            self.advance();
+                            let mut args = Vec::new();
+                            if !self.peek().map_or(false, |t| *t == Token::RParen) {
+                                args.push(self.parse_expression());
+                                while self.expect(Token::Comma) {
+                                    args.push(self.parse_expression());
+                                }
+                            }
+                            self.expect(Token::RParen);
+                            Expr::Apply {
+                                func: Box::new(Expr::PropAccess { obj: Box::new(base), prop: p }),
+                                args,
+                            }
+                        } else {
+                            Expr::PropAccess { obj: Box::new(base), prop: p }
+                        }
+                    }
+                    _ => base,
+                }
+            } else { base }
+        } else {
+            base
+        }
+    }
+}

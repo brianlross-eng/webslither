@@ -1,0 +1,10 @@
+[package]
+name = "agent"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+fingerprint = { path = "../fingerprint" }
+http = { path = "../http" }
+dom = { path = "../dom" }
+js = { path = "../js" }

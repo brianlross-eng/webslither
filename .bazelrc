@@ -1,0 +1,7 @@
+# Memory limit for every test: 4 GB each, 60 s.
+# Added 2026-12-26: js_tests looped forever, used 60 GB and crashed Hermes on
+# this machine several times. Do not remove. If a test hits this limit, the
+# code under test has an endless loop: fix the loop, do not raise the limit.
+test --run_under="/usr/bin/prlimit --as=4294967296 --"
+test --test_timeout=60
+test --local_test_jobs=2

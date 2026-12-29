@@ -1,0 +1,16 @@
+[workspace]
+members = [
+    "fingerprint",
+    "http",
+    "dom",
+    "js",
+    "agent",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+ureq = { version = "3.6", default-features = false, features = ["rustls", "gzip", "charset", "json"] }

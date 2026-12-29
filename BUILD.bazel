@@ -1,0 +1,219 @@
+# WebSlither — Bazel build for Rust modules
+# All modules use Rust dialect (.rs) for initial implementation.
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rust_binary")
+
+# =============================================================================
+# Fingerprint module — TLS ClientHello profiles
+# =============================================================================
+rust_library(
+    name = "fingerprint",
+    srcs = [
+        "fingerprint/src/lib.rs",
+        "fingerprint/src/profiles.rs",
+        "fingerprint/src/client_hello.rs",
+        "fingerprint/src/ciphers.rs",
+    ],
+    visibility = ["//visibility:public"],
+    edition = "2024",
+)
+
+# =============================================================================
+# HTTP module — Stealth HTTP client
+# =============================================================================
+rust_library(
+    name = "http",
+    srcs = [
+        "http/src/lib.rs",
+        "http/src/headers.rs",
+        "http/src/types.rs",
+        "http/src/cookies.rs",
+        "http/src/client.rs",
+        "http/src/testserver.rs",
+    ],
+    deps = ["@crates//:ureq", ":fingerprint"],
+    visibility = ["//visibility:public"],
+    edition = "2024",
+)
+
+# =============================================================================
+# DOM module — HTML/CSS parser
+# =============================================================================
+rust_library(
+    name = "dom",
+    srcs = [
+        "dom/src/lib.rs",
+        "dom/src/node.rs",
+        "dom/src/tree.rs",
+        "dom/src/parser.rs",
+        "dom/src/selector.rs",
+        "dom/src/text.rs",
+    ],
+    visibility = ["//visibility:public"],
+    edition = "2024",
+)
+
+# =============================================================================
+# JS module — JavaScript evaluation engine
+# =============================================================================
+rust_library(
+    name = "js",
+    srcs = [
+        "js/src/lib.rs",
+        "js/src/ast.rs",
+        "js/src/runtime.rs",
+        "js/src/lexer.rs",
+        "js/src/parser.rs",
+        "js/src/interpreter.rs",
+        "js/src/engine.rs",
+        "js/src/navigator.rs",
+        "js/src/dom_reexport.rs",
+    ],
+    deps = [":fingerprint", ":dom"],
+    visibility = ["//visibility:public"],
+    edition = "2024",
+)
+
+# =============================================================================
+# Agent module — Agent-facing API
+# =============================================================================
+rust_library(
+    name = "agent",
+    srcs = [
+        "agent/src/lib.rs",
+        "agent/src/browser.rs",
+        "agent/src/page.rs",
+        "agent/src/errors.rs",
+    ],
+    deps = [":http", ":dom", ":js", ":fingerprint"],
+    visibility = ["//visibility:public"],
+    edition = "2024",
+)
+
+# =============================================================================
+# Test targets
+# =============================================================================
+rust_test(
+    name = "fingerprint_tests",
+    srcs = [
+        "fingerprint/src/lib.rs",
+        "fingerprint/src/profiles.rs",
+        "fingerprint/src/client_hello.rs",
+        "fingerprint/src/ciphers.rs",
+    ],
+    edition = "2024",
+)
+
+rust_test(
+    name = "http_tests",
+    srcs = [
+        "http/src/lib.rs",
+        "http/src/headers.rs",
+        "http/src/types.rs",
+        "http/src/cookies.rs",
+        "http/src/client.rs",
+        "http/src/testserver.rs",
+    ],
+    deps = ["@crates//:ureq", ":fingerprint"],
+    edition = "2024",
+)
+
+rust_test(
+    name = "dom_tests",
+    srcs = [
+        "dom/src/lib.rs",
+        "dom/src/node.rs",
+        "dom/src/tree.rs",
+        "dom/src/parser.rs",
+        "dom/src/selector.rs",
+        "dom/src/text.rs",
+    ],
+    edition = "2024",
+)
+
+rust_test(
+    name = "js_tests",
+    srcs = [
+        "js/src/lib.rs",
+        "js/src/ast.rs",
+        "js/src/runtime.rs",
+        "js/src/lexer.rs",
+        "js/src/parser.rs",
+        "js/src/interpreter.rs",
+        "js/src/engine.rs",
+        "js/src/navigator.rs",
+        "js/src/dom_reexport.rs",
+    ],
+    deps = [":fingerprint", ":dom"],
+    edition = "2024",
+)
+
+rust_test(
+    name = "challenge_tests",
+    srcs = [
+        "agent/src/lib.rs",
+        "agent/src/browser.rs",
+        "agent/src/page.rs",
+        "agent/src/errors.rs",
+    ],
+    deps = [":http", ":dom", ":js", ":fingerprint"],
+    edition = "2024",
+    testonly = True,
+    crate_features = ["agent"],
+)
+
+rust_test(
+    name = "agent_tests",
+    srcs = [
+        "agent/src/lib.rs",
+        "agent/src/browser.rs",
+        "agent/src/page.rs",
+        "agent/src/errors.rs",
+    ],
+    deps = [":http", ":dom", ":js", ":fingerprint"],
+    edition = "2024",
+)
+
+# Binary to debug challenge patterns
+rust_binary(
+    name = "challenge_debug",
+    srcs = ["agent/tests/challenge_test.rs"],
+    deps = [":agent"],
+    edition = "2024",
+)
+
+# Separate test binary for challenge patterns
+rust_test(
+    name = "challenge_patterns",
+    srcs = ["agent/tests/challenge_test.rs"],
+    deps = [":agent"],
+    edition = "2024",
+    testonly = True,
+)
+
+# Live fetch test binary (hermetic mock + gated real-network tests)
+rust_test(
+    name = "live_fetch",
+    srcs = ["agent/tests/live_fetch.rs"],
+    deps = [":agent", ":http"],
+    edition = "2024",
+    testonly = True,
+)
+
+# Real-bytes title extraction tests (fixture: verbatim reddit.com response)
+rust_test(
+    name = "real_bytes",
+    srcs = ["agent/tests/real_bytes.rs"],
+    data = ["agent/tests/fixtures/reddit_real.html"],
+    deps = [":agent"],
+    edition = "2024",
+    testonly = True,
+)
+
+# Challenge page JS test binary
+rust_binary(
+    name = "challenge_pages",
+    srcs = ["agent/tests/challenge_pages.rs"],
+    deps = [":agent"],
+    edition = "2024",
+)
