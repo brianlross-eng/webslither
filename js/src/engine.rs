@@ -1335,6 +1335,28 @@ typeof result"#;
     const INTERP_SRC: &str = include_str!("interpreter.rs");
     const RUNTIME_SRC: &str = include_str!("runtime.rs");
     const PARSER_SRC: &str = include_str!("parser.rs");
+    // CodeQC round 7 WARNING: the audit sweep only covered the three files
+    // above. engine.rs, lexer.rs, ast.rs, navigator.rs and the dom re-export
+    // shim are in the js crate's recursion surface too — sweep them all.
+    const ENGINE_SRC: &str = include_str!("engine.rs");
+    const LEXER_SRC: &str = include_str!("lexer.rs");
+    const AST_SRC: &str = include_str!("ast.rs");
+    const NAVIGATOR_SRC: &str = include_str!("navigator.rs");
+    const DOM_REEXPORT_SRC: &str = include_str!("dom_reexport.rs");
+
+    /// All swept js-crate sources, in a stable order.
+    fn audit_sources() -> Vec<(&'static str, &'static str)> {
+        vec![
+            ("interpreter.rs", INTERP_SRC),
+            ("runtime.rs", RUNTIME_SRC),
+            ("parser.rs", PARSER_SRC),
+            ("engine.rs", ENGINE_SRC),
+            ("lexer.rs", LEXER_SRC),
+            ("ast.rs", AST_SRC),
+            ("navigator.rs", NAVIGATOR_SRC),
+            ("dom_reexport.rs", DOM_REEXPORT_SRC),
+        ]
+    }
 
     #[test]
     fn test_unbraced_stmt_nesting_fires_catchably() {
@@ -1346,7 +1368,8 @@ typeof result"#;
         //   unbraced if depth 1650: PROCESS DIED (SIGABRT)
         // Same for while/for; try is heavier (catch_unwind, death ~1250).
         // The universal eval_stmt charge (STMT_STACK_COST=5500) now fires at
-        // ~1272 levels — before native death — as a catchable Err.
+        // ~1335 levels (7,340,032 / 5500) — before native death — as a
+        // catchable Err.
         let h = std::thread::Builder::new()
             .stack_size(2 * 1024 * 1024)
             .spawn(|| {
@@ -1388,6 +1411,46 @@ typeof result"#;
     }
 
     #[test]
+    fn test_unary_chain_fires_catchably() {
+        // CodeQC round 7 ERROR. `!!!!!...!1` recurses through parse_unary per
+        // level with no charge and no cap: measured ~620B/level, native
+        // SIGABRT at ~13500 levels on the 8MB worker (probe shape
+        // unary_chain, js/tests/stack_probe.rs). PARSER_UNARY_STACK_COST=700
+        // now fires catchably at ~10485 levels (7,340,032 / 700), ~22% under
+        // the native death.
+        let h = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let mut engine = JsEngine::new();
+                // 13000 levels: parse budget fires (13000 * 700 = 9.1MB >
+                // 7,340,032). Pre-fix this SIGABRT'd natively.
+                let code = format!("{}1", "!".repeat(13000));
+                match engine.evaluate(&code) {
+                    JsResult::Err(_) => {}
+                    JsResult::Ok(s) => panic!("unary chain depth 13000 should error via the budget, got Ok({})", s),
+                }
+                // 500 levels: under budget and under MAX_EXPR_DEPTH (600).
+                let small = format!("{}1", "!".repeat(500));
+                match engine.evaluate(&small) {
+                    JsResult::Ok(_) => {}
+                    JsResult::Err(e) => panic!("unary chain depth 500 is under budget, got Err({})", e),
+                }
+                // Minus chains recurse the same path — space-separated, since
+                // the lexer pairs adjacent `-` `-` into MinusMinus (--) and a
+                // contiguous run never reaches parse_unary per level.
+                let mcode = format!("{}1", "- ".repeat(13000));
+                match engine.evaluate(&mcode) {
+                    JsResult::Err(_) => {}
+                    JsResult::Ok(s) => panic!("minus chain depth 13000 should error, got Ok({})", s),
+                }
+                // Engine survived: still evaluates.
+                assert_eq!(engine.evaluate_str("1 + 1"), "2");
+            })
+            .expect("spawn 2MB caller thread");
+        h.join().expect("2MB caller thread died — unary chain nesting overflowed the worker natively");
+    }
+
+    #[test]
     fn test_dom_walker_composed_with_chain_fires_catchably() {
         // CodeQC round 6 ERROR B-2. The runtime.rs DOM walkers recurse over
         // the tree with no charge, so a charged eval chain composed with a
@@ -1400,13 +1463,25 @@ typeof result"#;
             .stack_size(2 * 1024 * 1024)
             .spawn(|| {
                 let mut engine = JsEngine::new();
-                // chain=550 (6.05MB charged) + tree=2998 walked: the walker's
-                // DOM_STACK_COST pushes the total past 7MB -> catchable Err.
-                // Pre-fix this was Ok (survived natively) or SIGABRT (CTO's
-                // chain=500 repro). Test all four walkers.
+                // CodeQC round 7 WARNING: chain=550 dies in the PARSER budget
+                // (~341 paren levels * 21KB = 7,332,864 > 7,340,032 is crossed
+                // at 550 levels), which masked whether the DOM walker charge
+                // actually fired. textContent at chain=340 parses under the
+                // parser budget (340 * 21KB = 7,311,360 < 7,340,032) and then
+                // dies in the RUNTIME budget: chain 340 * 11KB = 3,829,760 +
+                // tree 2998 * DOM_STACK_COST(1300) = 3,897,400 -> 7,727,160 >
+                // 7,340,032. That is the assertion that protects the walker
+                // charge. tag/innerHTML/querySelector keep chain=550, where
+                // the parser budget fires first (method-arg expressions add a
+                // 21KB charge) — still a catchable Err, just a different family.
+                let tcode = format!("{} {}", audit_tree(2998), audit_rnest(340, "e0.textContent.length"));
+                match engine.evaluate(&tcode) {
+                    JsResult::Err(_) => {}
+                    JsResult::Ok(s) => panic!("textContent walker composed with chain=340 tree=2998 should error via the runtime budget, got Ok({})", s),
+                }
+                // chain=550 shapes: parser budget fires (7,355,868 charged).
                 let shapes = [
                     ("getElementsByTagName", audit_rnest(550, "e0.getElementsByTagName('div').length")),
-                    ("textContent", audit_rnest(550, "e0.textContent.length")),
                     ("innerHTML", audit_rnest(550, "e0.innerHTML.length")),
                 ];
                 for (name, expr) in shapes {
@@ -1463,6 +1538,8 @@ typeof result"#;
             (&interp, "fn run_func_body(", "push_stack(CALL_STACK_COST)"),
             // parser: universal statement choke point (ERROR B-1 parse side)
             (&parser, "fn parse_statement(", "push_stack(crate::interpreter::PARSER_STMT_STACK_COST)"),
+            // parser: unary chains (CodeQC round 7 ERROR — `-`/`!` self-recursion)
+            (&parser, "fn parse_unary(", "push_stack(crate::interpreter::PARSER_UNARY_STACK_COST)"),
             // parser: paren/grammar chain + block
             (&parser, "fn parse_expression(", "push_stack(crate::interpreter::PARSER_EXPR_STACK_COST)"),
             (&parser, "fn parse_block(", "push_stack(crate::interpreter::PARSER_BLOCK_STACK_COST)"),
@@ -1489,16 +1566,26 @@ typeof result"#;
             "parse_json must be depth-capped (MAX_JSON_DEPTH)"
         );
 
-        // General sweep: every self-recursive fn in the three files must be
-        // bounded — charge push_stack, route through a charged choke point, or
-        // carry an explicit depth cap (JSON.parse uses MAX_JSON_DEPTH).
+        // General sweep: every self-recursive fn in EVERY swept js-crate source
+        // must be bounded — charge push_stack, route through a charged choke
+        // point, or carry an explicit depth cap (JSON.parse uses
+        // MAX_JSON_DEPTH). CodeQC round 7 WARNING: this used to cover only
+        // interpreter/runtime/parser; engine/lexer/ast/navigator/dom_reexport
+        // are swept too.
+        //
+        // choke_points: fn names whose own recursion is charged (verified by
+        // the `required` list above). parse_unary/parse_primary were removed
+        // from this list in round 7 — parse_unary used to hide here while
+        // charging nothing (the round-7 ERROR); it charges now, and
+        // parse_primary does not self-recurse at all.
         let choke_points = [
             "eval_stmt(", "eval_expr(", "exec_stmts(", "run_func_body(",
             "parse_statement(", "parse_expression(", "parse_block(",
-            "parse_statement_block(", "parse_paren_sequence(", "parse_unary(",
-            "parse_primary(", "push_stack(", "MAX_JSON_DEPTH", "depth > ",
+            "parse_statement_block(", "parse_paren_sequence(",
+            "push_stack(", "MAX_JSON_DEPTH", "depth > ",
         ];
-        for (label, src) in [("interpreter.rs", &interp), ("runtime.rs", &runtime), ("parser.rs", &parser)] {
+        let sources = audit_sources();
+        for (label, src) in &sources {
             for (name, body) in fn_bodies(src) {
                 if !is_self_recursive(&name, &body) {
                     continue;
@@ -1511,6 +1598,100 @@ typeof result"#;
                     label, name
                 );
             }
+        }
+
+        // CodeQC round 7 WARNING: the self-recursion sweep above misses
+        // MUTUAL recursion (A -> B -> A), which is the same native-stack
+        // risk. Build a call graph over all swept sources (edges by fn name;
+        // same-name fns in different files merge) and require every cycle to
+        // contain at least a billed fn — one that charges push_stack or
+        // carries an explicit depth cap.
+        use std::collections::{HashMap, HashSet};
+        let mut by_name: HashMap<String, Vec<(&'static str, String)>> = HashMap::new();
+        for (label, src) in &sources {
+            for (name, body) in fn_bodies(src) {
+                if name.is_empty() {
+                    continue;
+                }
+                by_name.entry(name.clone()).or_default().push((label, body));
+            }
+        }
+        let names: Vec<String> = by_name.keys().cloned().collect();
+        // edge: caller name -> callee name when the caller body invokes the
+        // callee (self.NAME( or a bare NAME( not qualified by . : _ or an
+        // identifier char — same rule as is_self_recursive).
+        let mut graph: HashMap<String, HashSet<String>> = HashMap::new();
+        for caller in &names {
+            let mut targets: HashSet<String> = HashSet::new();
+            for (_, body) in by_name.get(caller).unwrap() {
+                for callee in &names {
+                    if callee == caller {
+                        continue;
+                    }
+                    if body.contains(&format!("self.{}(", callee)) || calls_bare(body, callee) {
+                        targets.insert(callee.clone());
+                    }
+                }
+            }
+            graph.insert(caller.clone(), targets);
+        }
+        // SCCs by mutual reachability (the graph is small — a few hundred
+        // fns — so n BFS passes are cheap and obviously correct).
+        let reachable = |from: &str, to: &str| -> bool {
+            if from == to {
+                return true;
+            }
+            let mut seen: HashSet<String> = HashSet::new();
+            let mut queue: Vec<String> = vec![from.to_string()];
+            while let Some(cur) = queue.pop() {
+                if cur == to {
+                    return true;
+                }
+                if !seen.insert(cur.clone()) {
+                    continue;
+                }
+                if let Some(targets) = graph.get(&cur) {
+                    for t in targets {
+                        if !seen.contains(t) {
+                            queue.push(t.clone());
+                        }
+                    }
+                }
+            }
+            false
+        };
+        let mut sccs: Vec<Vec<String>> = Vec::new();
+        let mut assigned: HashSet<String> = HashSet::new();
+        for name in &names {
+            if assigned.contains(name) {
+                continue;
+            }
+            let comp: Vec<String> = names
+                .iter()
+                .filter(|n| reachable(name, n) && reachable(n, name))
+                .cloned()
+                .collect();
+            for n in &comp {
+                assigned.insert(n.clone());
+            }
+            sccs.push(comp);
+        }
+        let billed = |name: &str| {
+            by_name.get(name).map_or(false, |entries| {
+                entries.iter().any(|(_, body)| {
+                    body.contains("push_stack(") || body.contains("MAX_JSON_DEPTH") || body.contains("depth > ")
+                })
+            })
+        };
+        for comp in &sccs {
+            if comp.len() < 2 {
+                continue; // single-fn self-loops are covered by the sweep above
+            }
+            assert!(
+                comp.iter().any(|n| billed(n)),
+                "mutual recursion cycle {:?} contains no billed fn — every cycle must charge push_stack or carry a depth cap",
+                comp
+            );
         }
     }
 
@@ -1595,6 +1776,13 @@ fn is_self_recursive(name: &str, body: &str) -> bool {
     if body.contains(&format!("self.{}(", name)) {
         return true;
     }
+    calls_bare(body, name)
+}
+
+/// True if the body invokes `name` as a bare call — `NAME(` not preceded by
+/// `.`, `:` or `_`, or an identifier char (so `self.runtime.pop_stack(` or
+/// `Runtime::new(` do not count).
+fn calls_bare(body: &str, name: &str) -> bool {
     let needle = format!("{}(", name);
     for (i, _) in body.match_indices(&needle) {
         let prev = body[..i].chars().next_back();

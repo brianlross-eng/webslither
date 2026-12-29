@@ -541,7 +541,20 @@ impl Parser {
         left
     }
 
+    /// CodeQC round 7 ERROR: parse_unary self-recurses on `-`/`!`/`typeof`
+    /// chains with no charge and no cap — measured ~620B/level, native
+    /// SIGABRT at ~13500 '!' levels on the 8MB worker. The wrapper charges
+    /// PARSER_UNARY_STACK_COST per level (fires catchably at ~10485 levels,
+    /// ~22% under native death); the recursion in parse_unary_inner routes
+    /// back through this charged wrapper.
     fn parse_unary(&mut self) -> Expr {
+        self.push_stack(crate::interpreter::PARSER_UNARY_STACK_COST);
+        let expr = self.parse_unary_inner();
+        self.pop_stack(crate::interpreter::PARSER_UNARY_STACK_COST);
+        expr
+    }
+
+    fn parse_unary_inner(&mut self) -> Expr {
         if self.peek().map_or(false, |t| *t == Token::Minus) {
             self.advance();
             let expr = self.parse_unary();

@@ -59,8 +59,8 @@ pub const CALL_STACK_COST: usize = 33 * 1024;
 pub const STMT_STACK_COST: usize = 5500;
 /// Extra charge on the Stmt::Try arm on top of STMT_STACK_COST: unbraced try
 /// nests via catch_unwind frames (measured 6KB/level, death ~1250 — heavier
-/// than if/while/for). 5500 + 2000 = 7500/level fires at ~933 levels, ~25%
-/// under the native death.
+/// than if/while/for). 5500 + 2000 = 7500/level fires at ~979 levels
+/// (7,340,032 / 7500), ~22% under the native death.
 pub const TRY_STACK_COST: usize = 2000;
 /// Kept for the block-cap arithmetic documentation; now equals STMT_STACK_COST
 /// because the universal eval_stmt charge covers Block nesting.
@@ -70,13 +70,18 @@ pub const PARSER_BLOCK_STACK_COST: usize = 1228;
 /// Parser charge for every parse_statement level (CodeQC round 6 ERROR B-1:
 /// parse_if -> parse_statement_block -> parse_statement recurses per unbraced
 /// statement uncharged; measured 1.15KB/level, death ~6500). 1500 fires at
-/// ~4666 levels, ~28% under native death.
+/// ~4890 levels (7,340,032 / 1500), ~25% under native death.
 pub const PARSER_STMT_STACK_COST: usize = 1500;
+/// Parser charge for every parse_unary level (CodeQC round 7 ERROR: parse_unary
+/// self-recurses on `-`/`!`/`typeof` chains with no charge and no cap —
+/// measured ~620B/level, native SIGABRT at ~13500 '!' levels). 700 fires at
+/// ~10485 levels (7,340,032 / 700), ~22% under the native death.
+pub const PARSER_UNARY_STACK_COST: usize = 700;
 /// DOM walker charge per recursion level (CodeQC round 6 ERROR B-2). The
 /// heaviest walker (textContent/extract_text) measured ~1KB/level; 1300 is
-/// the conservative round-up. Fires at ~5384 pure-walker levels (~31% under
-/// the ~7750 native death) and, composed with a charged chain, fires as soon
-/// as chain + walker total exceeds STACK_BUDGET.
+/// the conservative round-up. Fires at ~5646 pure-walker levels
+/// (7,340,032 / 1300; ~27% under the ~7750 native death) and, composed with
+/// a charged chain, fires as soon as chain + walker total exceeds STACK_BUDGET.
 pub const DOM_STACK_COST: usize = 1300;
 /// Maximum JSON.parse nesting depth (object/array). The parser recurses per
 /// level with no cap; 512 is far beyond any real payload and well under the

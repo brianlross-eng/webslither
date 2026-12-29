@@ -117,6 +117,30 @@ fn probe() {
                     let stmts = parser.parse();
                     println!("parse_unbraced_if n={} -> {} stmts", n, stmts.len());
                 }
+                // ---- CodeQC round 7 shapes ----
+                // Unary chain: `!!!!!...!1` recurses parse_unary per level.
+                // Pre-fix: ~620B/level charged nothing, native SIGABRT at
+                // ~13500 on this 8MB worker. Post-fix: PARSER_UNARY_STACK_COST
+                // =700 fires catchably at ~10485 levels (7,340,032 / 700).
+                "unary_chain" => {
+                    let code = format!("{}1", "!".repeat(n));
+                    let mut engine = JsEngine::new();
+                    match engine.evaluate(&code) {
+                        js::engine::JsResult::Ok(s) => println!("unary_chain n={} -> Ok({})", n, s),
+                        js::engine::JsResult::Err(e) => println!("unary_chain n={} -> Err({})", n, e),
+                    }
+                }
+                // Minus unary chain, space-separated — the lexer pairs adjacent
+                // `-` `-` into MinusMinus, so a contiguous run never reaches
+                // parse_unary per level.
+                "unary_chain_minus" => {
+                    let code = format!("{}1", "- ".repeat(n));
+                    let mut engine = JsEngine::new();
+                    match engine.evaluate(&code) {
+                        js::engine::JsResult::Ok(s) => println!("unary_chain_minus n={} -> Ok({})", n, s),
+                        js::engine::JsResult::Err(e) => println!("unary_chain_minus n={} -> Err({})", n, e),
+                    }
+                }
                 // B-1 while: `var i=n; while(i--) while(i--) ... var z=1;`
                 // enters n nested whiles (each cond consumes one i), then
                 // unwinds. Eval recursion depth n.
