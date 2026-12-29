@@ -14,6 +14,7 @@ rust_library(
         "fingerprint/src/client_hello.rs",
         "fingerprint/src/ciphers.rs",
     ],
+    deps = ["@crates//:rand"],
     visibility = ["//visibility:public"],
     edition = "2024",
 )
@@ -31,7 +32,7 @@ rust_library(
         "http/src/client.rs",
         "http/src/testserver.rs",
     ],
-    deps = ["@crates//:ureq", ":fingerprint"],
+    deps = ["@crates//:rustls", "@crates//:webpki-roots", ":fingerprint"],
     visibility = ["//visibility:public"],
     edition = "2024",
 )
@@ -101,6 +102,7 @@ rust_test(
         "fingerprint/src/client_hello.rs",
         "fingerprint/src/ciphers.rs",
     ],
+    deps = ["@crates//:rand"],
     edition = "2024",
 )
 
@@ -114,7 +116,7 @@ rust_test(
         "http/src/client.rs",
         "http/src/testserver.rs",
     ],
-    deps = ["@crates//:ureq", ":fingerprint"],
+    deps = ["@crates//:rustls", "@crates//:webpki-roots", ":fingerprint"],
     edition = "2024",
 )
 

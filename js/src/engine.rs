@@ -206,6 +206,34 @@ pub fn extract_scripts_from_dom(node: &crate::dom_reexport::node::DomNode) -> Ve
     scripts
 }
 
+/// Collect the src URLs of all <script src="..."> tags in document order.
+/// External scripts are not evaluated by extract_scripts_from_dom (it only
+/// returns inline code); callers that have an HTTP fetcher should pull these
+/// and evaluate them too (see Page::execute_scripts_fetching).
+pub fn extract_script_srcs_from_dom(node: &crate::dom_reexport::node::DomNode) -> Vec<String> {
+    let mut srcs = Vec::new();
+    let mut stack: Vec<(&crate::dom_reexport::node::DomNode, usize)> =
+        vec![(node, 0)];
+    while let Some((n, depth)) = stack.pop() {
+        if depth > MAX_SCRIPT_SCAN_DEPTH {
+            continue;
+        }
+        if let crate::dom_reexport::node::NodeType::Element { ref name, ref attributes } = n.node_type {
+            if name == "script" {
+                for attr in attributes {
+                    if attr.name.eq_ignore_ascii_case("src") && !attr.value.is_empty() {
+                        srcs.push(attr.value.clone());
+                    }
+                }
+            }
+        }
+        for child in &n.children {
+            stack.push((child, depth + 1));
+        }
+    }
+    srcs
+}
+
 /// Maximum DOM depth for the script-extraction scan. This is an iterative
 /// walk with an explicit stack (not recursion), so its bound is unrelated to
 /// the parser's MAX_DOM_DEPTH (dom/src/lib.rs) — named distinctly so the two

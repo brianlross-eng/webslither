@@ -93,6 +93,9 @@ pub struct Request {
     pub redirects: bool,
     pub follow_count: u32,
     pub max_redirects: u32,
+    /// Extra headers appended verbatim to the request (e.g. Content-Type for
+    /// form submits). send() adds these after the profile headers.
+    pub extra_headers: Vec<(String, String)>,
 }
 
 impl Request {
@@ -106,6 +109,7 @@ impl Request {
             redirects: true,
             follow_count: 0,
             max_redirects: 10,
+            extra_headers: Vec::new(),
         }
     }
 
@@ -119,6 +123,7 @@ impl Request {
             redirects: true,
             follow_count: 0,
             max_redirects: 10,
+            extra_headers: Vec::new(),
         }
     }
 
@@ -129,6 +134,12 @@ impl Request {
 
     pub fn with_body(mut self, body: Vec<u8>) -> Request {
         self.body = body;
+        self
+    }
+
+    /// Append a header that send() will emit verbatim (e.g. Content-Type).
+    pub fn with_extra_header(mut self, name: &str, value: &str) -> Request {
+        self.extra_headers.push((name.to_string(), value.to_string()));
         self
     }
 }
@@ -174,11 +185,11 @@ impl Status {
     pub const SERVICE_UNAVAILABLE: Status = Status { code: 503, reason: "Service Unavailable" };
 
     pub fn is_success(&self) -> bool {
-        self.code >= 200 && self.code < 400
+        self.code >= 200 && self.code < 300
     }
 
     pub fn is_redirect(&self) -> bool {
-        self.code == 301 || self.code == 302 || self.code == 307 || self.code == 308
+        self.code == 301 || self.code == 302 || self.code == 303 || self.code == 307 || self.code == 308
     }
 }
 
@@ -208,7 +219,11 @@ pub struct Cookie {
 }
 
 impl Cookie {
-    /// Parse a Set-Cookie header value
+    /// Parse a Set-Cookie header value.
+    ///
+    /// Cookie values may contain ';' (real servers send them). Segments after
+    /// the first that are neither attributes nor known flags are treated as
+    /// continuations of the cookie value rather than dropped.
     pub fn parse_set_cookie(value: &str) -> Option<Cookie> {
         let parts: Vec<&str> = value.split(';').collect();
         if parts.is_empty() {
@@ -216,13 +231,17 @@ impl Cookie {
         }
 
         let name_value: Vec<&str> = parts[0].trim().splitn(2, '=').collect();
-        if name_value.len() != 2 {
-            return None;
-        }
+        let name = name_value[0].trim().to_string();
+        // Bare flag cookie (e.g. "flag" with no =value) keeps an empty value.
+        let cookie_value = if name_value.len() == 2 {
+            name_value[1].trim().to_string()
+        } else {
+            String::new()
+        };
 
         let mut cookie = Cookie {
-            name: name_value[0].trim().to_string(),
-            value: name_value[1].trim().to_string(),
+            name,
+            value: cookie_value,
             domain: String::new(),
             path: "/".to_string(),
             expires: None,
@@ -233,8 +252,15 @@ impl Cookie {
             same_site: None,
         };
 
+        const KNOWN_ATTRS: &[&str] = &[
+            "domain", "path", "expires", "max-age", "secure", "httponly", "samesite",
+        ];
+
         for part in parts.iter().skip(1) {
             let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
             if let Some((k, v)) = trimmed.split_once('=') {
                 let key = k.trim().to_lowercase();
                 let val = v.trim().to_string();
@@ -250,6 +276,20 @@ impl Cookie {
                     "httponly" => cookie.http_only = true,
                     "samesite" => cookie.same_site = Some(val),
                     _ => {}
+                }
+            } else {
+                // No '=' — either a known flag or a value continuation.
+                let key = trimmed.to_lowercase();
+                if key == "secure" {
+                    cookie.secure = true;
+                } else if key == "httponly" {
+                    cookie.http_only = true;
+                } else if KNOWN_ATTRS.contains(&key.as_str()) {
+                    // Known attribute with no value — ignore.
+                } else {
+                    // Value continuation: rejoin with ';'
+                    cookie.value.push(';');
+                    cookie.value.push_str(trimmed);
                 }
             }
         }
@@ -389,10 +429,33 @@ fn month_to_num(s: &str) -> Option<u32> {
 
 /// Calculate days since Unix epoch (1970-01-01) for a given year/month/day
 fn days_since_epoch(year: u32, month: u32, day: u32) -> u64 {
-    // Simplified calculation for dates >= 1970
-    let mut days = 0u64;
+    // Validate inputs
+    if month < 1 || month > 12 || day < 1 || day > 31 {
+        return 0;
+    }
+
+    // Handle pre-1970 dates
+    if year < 1970 {
+        // Count backwards from 1970-01-01
+        let mut days = 0u64;
+        for y in year..1970 {
+            days += if is_leap_year(y) { 366 } else { 365 };
+        }
+        // Subtract days from Jan 1 of the target year to the given date
+        let month_days = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+        let mut day_offset = 0u64;
+        for m in 1..month {
+            day_offset += month_days[m as usize] as u64;
+            if m == 2 && is_leap_year(year) {
+                day_offset += 1;
+            }
+        }
+        day_offset += (day - 1) as u64;
+        return days.saturating_sub(day_offset);
+    }
 
     // Days from complete years
+    let mut days = 0u64;
     for y in 1970..year {
         days += if is_leap_year(y) { 366 } else { 365 };
     }

@@ -57,23 +57,42 @@ impl CookieJar {
         }
     }
 
-    // Get all cookies for a given domain using RFC 6265 domain matching
+    // Get all cookies for a given domain using RFC 6265 domain matching.
+    // Collects from ALL matching domain buckets (e.g. both "example.com" and
+    // ".example.com"), not just the first one.
     pub fn get_cookies_for_domain(&self, domain: &str) -> Vec<&Cookie> {
+        let mut result: Vec<&Cookie> = Vec::new();
         for domain_cookies in self.cookies.iter() {
             if domain_matches(domain_cookies.domain.as_str(), domain) {
-                return domain_cookies
-                    .cookies
-                    .iter()
-                    .filter(|c| !is_expired(c))
-                    .collect();
+                result.extend(
+                    domain_cookies
+                        .cookies
+                        .iter()
+                        .filter(|c| !is_expired(c)),
+                );
             }
         }
-        Vec::new()
+        result
+    }
+
+    // Path-aware variant: additionally filters by RFC 6265 §5.1.4 path
+    // matching so cookies scoped to e.g. /search are not sent to every path.
+    pub fn get_cookies_for_domain_path(&self, domain: &str, path: &str) -> Vec<&Cookie> {
+        self.get_cookies_for_domain(domain)
+            .into_iter()
+            .filter(|c| path_matches(&c.path, path))
+            .collect()
     }
 
     // Get cookies as a Cookie header value string
     pub fn get_cookie_header(&self, domain: &str) -> String {
         let cookies = self.get_cookies_for_domain(domain);
+        Cookie::cookies_to_header(&cookies.iter().copied().collect::<Vec<_>>())
+    }
+
+    // Path-aware Cookie header value
+    pub fn get_cookie_header_for_path(&self, domain: &str, path: &str) -> String {
+        let cookies = self.get_cookies_for_domain_path(domain, path);
         Cookie::cookies_to_header(&cookies.iter().copied().collect::<Vec<_>>())
     }
 
@@ -125,9 +144,12 @@ fn domain_matches(cookie_domain: &str, request_domain: &str) -> bool {
             return false;
         }
         // Check if request domain is a subdomain of the cookie domain
-        if request_lower.len() > suffix.len() + 1
+        // Use byte indexing for correct non-ASCII domain handling
+        let req_bytes = request_lower.as_bytes();
+        let suf_bytes = suffix.as_bytes();
+        if req_bytes.len() > suf_bytes.len() + 1
             && request_lower.ends_with(suffix)
-            && request_lower.chars().nth(request_lower.len() - suffix.len() - 1) == Some('.')
+            && req_bytes[req_bytes.len() - suf_bytes.len() - 1] == b'.'
         {
             return true;
         }
@@ -136,33 +158,50 @@ fn domain_matches(cookie_domain: &str, request_domain: &str) -> bool {
     false
 }
 
-// Check if a cookie is expired
+// Check if a cookie is expired (RFC 6265 §5.3)
 fn is_expired(cookie: &Cookie) -> bool {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+
     if let Some(max_age) = cookie.max_age {
         if max_age <= 0 {
             return true;
         }
-        // Compare max-age against current time (simplified)
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        if cookie.max_age_created_at.map_or(false, |created| created + max_age as u64 <= now) {
+        // If max_age_created_at is None, treat as created now (RFC 6265 §4.1.2)
+        let created = cookie.max_age_created_at.unwrap_or(now);
+        if created + max_age as u64 <= now {
             return true;
         }
     }
     if let Some(expires) = cookie.expires {
-        // expires is 0 on parse failure (epoch), treat as non-expired
-        if expires > 0 {
-            // Compare with current time (simplified)
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            return now >= expires;
+        // RFC 6265: expires == 0 (epoch) means expired
+        if expires == 0 {
+            return true;
+        }
+        if now >= expires {
+            return true;
         }
     }
     false
+}
+
+// RFC 6265 §5.1.4 path matching. Empty cookie path is treated as "/".
+fn path_matches(cookie_path: &str, request_path: &str) -> bool {
+    let cpath = if cookie_path.is_empty() { "/" } else { cookie_path };
+    let rpath = if request_path.is_empty() { "/" } else { request_path };
+    if cpath == rpath {
+        return true;
+    }
+    if !rpath.starts_with(cpath) {
+        return false;
+    }
+    if cpath.ends_with('/') {
+        return true;
+    }
+    // First char of rpath not in cpath must be '/'
+    rpath.as_bytes().get(cpath.len()) == Some(&b'/')
 }
 
 // Domain wildcard matching for cookies

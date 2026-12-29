@@ -79,10 +79,9 @@ fn chrome_120_impl() -> FingerprintProfile {
         // build_client_hello fields
         point_formats: vec![0x00], // uncompressed point format
         sig_algs: vec![
-            0x08, 0x04, 0x08, 0x05, 0x08, 0x06, // RSA-PSS
-            0x08, 0x07, 0x08, 0x08, 0x08, 0x09, // RSA-PKCS1
-            0x04, 0x03,                          // ECDSA
-            0x07, 0x01, 0x07, 0x02,             // Ed25519, Ed448
+            0x04, 0x03, 0x08, 0x04, 0x08, 0x07, 0x08, 0x06, 0x08, 0x05,
+            0x08, 0x09, 0x08, 0x08, 0x02, 0x01, 0x06, 0x03, 0x05, 0x03,
+            0x04, 0x01,
         ],
         tls_13_version: 0x0303,
         session_ticket: true,
@@ -117,52 +116,51 @@ const CHROME_120_CIPHERS: [CipherSuite; 16] = [
     CipherSuite { id: 0x009C, name: "TLS_RSA_WITH_AES_128_GCM_SHA256", tls_version: "TLS 1.2", key_exchange: "RSA", auth: "RSA", encryption: "AES-128-GCM", mac: "AEAD", tls13: false },
 ];
 
-// Chrome 120 TLS extensions
-const CHROME_120_EXTENSIONS: [Extension; 15] = [
+// Chrome 120 TLS extensions — IANA registry IDs
+const CHROME_120_EXTENSIONS: [Extension; 16] = [
     Extension { id: 0x0000, name: "server_name", data: &[] },
-    Extension { id: 0x0010, name: "supported_versions", data: &[0x02, 0x00, 0x02, 0x00, 0x03] },
-    Extension { id: 0x0017, name: "signature_algorithms", data: &[0x00, 0x30] },
-    Extension { id: 0x001B, name: "use_srtp", data: &[0x00, 0x05, 0x01, 0x00, 0x02] },
-    Extension { id: 0x0023, name: "application_layer_protocol_negotiation", data: &[0x00, 0x15, 0x00, 0x00] },
-    Extension { id: 0x002B, name: "status_request", data: &[0x00, 0x00] },
-    Extension { id: 0x0033, name: "supported_groups", data: &[0x00, 0x12] },
-    Extension { id: 0x0035, name: "exponentially_timed_random", data: &[0x00, 0x00] },
-    Extension { id: 0x0050, name: "session_ticket", data: &[0x00, 0x00] },
-    Extension { id: 0x0012, name: "encrypted_client_hello", data: &[0x00, 0x00] },
-    Extension { id: 0xFE0D, name: "alternative_services", data: &[0x00, 0x00] },
-    Extension { id: 0xFF01, name: "padding", data: &[0x00, 0x00] },
-    Extension { id: 0x001E, name: "key_share", data: &[0x00, 0x00] },
-    Extension { id: 0x000A, name: "renegotiation_info", data: &[0x01] },
+    Extension { id: 0x0017, name: "extended_master_secret", data: &[] },
+    Extension { id: 0xFF01, name: "renegotiation_info", data: &[0x01] },
+    Extension { id: 0x000A, name: "supported_groups", data: &[0x00, 0x06] },
+    Extension { id: 0x000B, name: "ec_point_formats", data: &[0x01, 0x00] },
+    Extension { id: 0x0023, name: "session_ticket", data: &[] },
+    Extension { id: 0x0010, name: "application_layer_protocol_negotiation", data: &[0x00, 0x06, 0x02, 0x68, 0x32, 0x08, 0x68, 0x74, 0x74, 0x70, 0x2F, 0x31, 0x2E, 0x31] },
+    Extension { id: 0x0005, name: "status_request", data: &[0x00, 0x00] },
+    Extension { id: 0x000D, name: "signature_algorithms", data: &[0x00, 0x0A, 0x04, 0x03, 0x08, 0x04, 0x08, 0x07, 0x08, 0x08, 0x08, 0x09, 0x08, 0x05, 0x08, 0x06, 0x04, 0x01, 0x05, 0x03, 0x06, 0x03] },
+    Extension { id: 0x0012, name: "signed_certificate_timestamp", data: &[0x00, 0x00] },
+    Extension { id: 0x0033, name: "key_share", data: &[0x00, 0x44, 0x00, 0x1D, 0x00, 0x20] },
+    Extension { id: 0x002B, name: "supported_versions", data: &[0x04, 0x03, 0x04, 0x03, 0x03] },
+    Extension { id: 0x001C, name: "record_size_limit", data: &[0x40, 0x01] },
+    Extension { id: 0x0015, name: "padding", data: &[] },
     Extension { id: 0x002D, name: "signed_certificate_timestamp", data: &[0x00, 0x00] },
+    Extension { id: 0x0035, name: "exponentially_timed_random", data: &[0x00, 0x00] },
 ];
 
-// Chrome 120 supported curves
-const CHROME_120_CURVES: [NamedCurve; 7] = [
+// Chrome 120 supported curves — IANA NamedCurve registry
+const CHROME_120_CURVES: [NamedCurve; 5] = [
     NamedCurve { id: 0x001D, name: "X25519" },
     NamedCurve { id: 0x0017, name: "secp256r1" },
     NamedCurve { id: 0x0018, name: "secp384r1" },
     NamedCurve { id: 0x0019, name: "secp521r1" },
-    NamedCurve { id: 0x001E, name: "X448" },
-    NamedCurve { id: 0x001C, name: "brainpoolP256r1" },
-    NamedCurve { id: 0x001D, name: "ffdhe2048" },
+    NamedCurve { id: 0x0100, name: "ffdhe2048" },
 ];
 
-// Chrome 120 signature schemes
+// Chrome 120 signature schemes — IANA SignatureScheme registry
 const CHROME_120_SIGS: [SignatureScheme; 14] = [
+    SignatureScheme { id: 0x0403, name: "ecdsa_secp256r1_sha256" },
+    SignatureScheme { id: 0x0804, name: "rsa_pss_rsae_sha256" },
     SignatureScheme { id: 0x0807, name: "rsa_pkcs1_sha256" },
-    SignatureScheme { id: 0x0808, name: "rsa_pkcs1_sha384" },
+    SignatureScheme { id: 0x0806, name: "rsa_pss_rsae_sha512" },
+    SignatureScheme { id: 0x0805, name: "rsa_pss_rsae_sha384" },
     SignatureScheme { id: 0x0809, name: "rsa_pkcs1_sha512" },
-    SignatureScheme { id: 0x0804, name: "ecdsa_secp256r1_sha256" },
-    SignatureScheme { id: 0x0805, name: "ecdsa_secp384r1_sha384" },
-    SignatureScheme { id: 0x0806, name: "ecdsa_secp521r1_sha512" },
-    SignatureScheme { id: 0x0704, name: "rsa_pss_rsae_sha256" },
-    SignatureScheme { id: 0x0705, name: "rsa_pss_rsae_sha384" },
-    SignatureScheme { id: 0x0706, name: "rsa_pss_rsae_sha512" },
+    SignatureScheme { id: 0x0808, name: "rsa_pkcs1_sha384" },
+    SignatureScheme { id: 0x0201, name: "rsa_pkcs1_sha1" },
+    SignatureScheme { id: 0x0603, name: "ecdsa_secp521r1_sha512" },
+    SignatureScheme { id: 0x0503, name: "ecdsa_secp384r1_sha384" },
+    SignatureScheme { id: 0x0401, name: "ecdsa_sha1" },
     SignatureScheme { id: 0x0701, name: "ed25519" },
     SignatureScheme { id: 0x0702, name: "ed448" },
-    SignatureScheme { id: 0x0403, name: "ecdsa_sha224" },
     SignatureScheme { id: 0x0203, name: "rsa_pkcs1_sha224" },
-    SignatureScheme { id: 0x0505, name: "rsa_pkcs1_sha1" },
 ];
 
 // ============================================================================
@@ -204,10 +202,9 @@ fn firefox_121_impl() -> FingerprintProfile {
         // build_client_hello fields
         point_formats: vec![0x00], // uncompressed point format
         sig_algs: vec![
-            0x04, 0x03, 0x04, 0x01, 0x05, 0x01, 0x05, 0x03, // ECDSA
-            0x08, 0x04, 0x08, 0x05, 0x08, 0x06,              // RSA-PSS
-            0x08, 0x07, 0x08, 0x08, 0x08, 0x09,              // RSA-PKCS1
-            0x07, 0x01, 0x07, 0x02,                           // Ed25519, Ed448
+            0x04, 0x03, 0x08, 0x04, 0x08, 0x07, 0x08, 0x06, 0x08, 0x05,
+            0x08, 0x09, 0x08, 0x08, 0x02, 0x01, 0x06, 0x03, 0x05, 0x03,
+            0x04, 0x01, 0x03, 0x03,
         ],
         tls_13_version: 0x0303,
         session_ticket: true,
@@ -228,29 +225,29 @@ const FIREFOX_121_CIPHERS: [CipherSuite; 12] = [
     CipherSuite { id: 0xC02B, name: "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256", tls_version: "TLS 1.2", key_exchange: "ECDHE", auth: "ECDSA", encryption: "AES-128-GCM", mac: "AEAD", tls13: false },
     CipherSuite { id: 0xC02F, name: "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384", tls_version: "TLS 1.2", key_exchange: "ECDHE", auth: "ECDSA", encryption: "AES-256-GCM", mac: "AEAD", tls13: false },
     CipherSuite { id: 0xC02C, name: "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256", tls_version: "TLS 1.2", key_exchange: "ECDHE", auth: "ECDSA", encryption: "CHACHA20-POLY1305", mac: "AEAD", tls13: false },
-    CipherSuite { id: 0xC030, name: "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256", tls_version: "TLS 1.2", key_exchange: "ECDHE", auth: "ECDSA", encryption: "AES-128-GCM", mac: "AEAD", tls13: false },
+    CipherSuite { id: 0xC030, name: "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384", tls_version: "TLS 1.2", key_exchange: "ECDHE", auth: "RSA", encryption: "AES-256-GCM", mac: "AEAD", tls13: false },
     CipherSuite { id: 0xC013, name: "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256", tls_version: "TLS 1.2", key_exchange: "ECDHE", auth: "ECDSA", encryption: "AES-128-CBC", mac: "SHA256", tls13: false },
     CipherSuite { id: 0xC014, name: "TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA", tls_version: "TLS 1.2", key_exchange: "ECDHE", auth: "ECDSA", encryption: "AES-256-CBC", mac: "SHA1", tls13: false },
-    CipherSuite { id: 0xC015, name: "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256", tls_version: "TLS 1.2", key_exchange: "ECDHE", auth: "ECDSA", encryption: "AES-128-CBC", mac: "SHA256", tls13: false },
-    CipherSuite { id: 0xC016, name: "TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA", tls_version: "TLS 1.2", key_exchange: "ECDHE", auth: "ECDSA", encryption: "AES-256-CBC", mac: "SHA1", tls13: false },
-    CipherSuite { id: 0xC017, name: "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", tls_version: "TLS 1.2", key_exchange: "ECDHE", auth: "RSA", encryption: "AES-128-GCM", mac: "AEAD", tls13: false },
+    CipherSuite { id: 0xC015, name: "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256", tls_version: "TLS 1.2", key_exchange: "ECDHE", auth: "RSA", encryption: "AES-128-CBC", mac: "SHA256", tls13: false },
+    CipherSuite { id: 0xC016, name: "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA", tls_version: "TLS 1.2", key_exchange: "ECDHE", auth: "RSA", encryption: "AES-256-CBC", mac: "SHA1", tls13: false },
+    CipherSuite { id: 0xC02D, name: "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", tls_version: "TLS 1.2", key_exchange: "ECDHE", auth: "RSA", encryption: "AES-128-GCM", mac: "AEAD", tls13: false },
 ];
 
 const FIREFOX_121_EXTENSIONS: [Extension; 14] = [
     Extension { id: 0x0000, name: "server_name", data: &[] },
-    Extension { id: 0x0010, name: "supported_versions", data: &[0x02, 0x00, 0x02, 0x00, 0x03] },
-    Extension { id: 0x000D, name: "status_request", data: &[0x00, 0x00] },
-    Extension { id: 0x0017, name: "signature_algorithms", data: &[0x00, 0x00] },
-    Extension { id: 0x0018, name: "signature_algorithms_cert", data: &[0x00, 0x00] },
-    Extension { id: 0x001B, name: "use_srtp", data: &[0x00, 0x05, 0x01, 0x00, 0x02] },
-    Extension { id: 0x0023, name: "application_layer_protocol_negotiation", data: &[0x00, 0x15, 0x00, 0x00] },
-    Extension { id: 0x0033, name: "supported_groups", data: &[0x00, 0x00] },
-    Extension { id: 0x000A, name: "key_share", data: &[0x00, 0x00] },
-    Extension { id: 0x0050, name: "session_ticket", data: &[0x00, 0x00] },
-    Extension { id: 0xFE0D, name: "early_data", data: &[0x00, 0x00] },
-    Extension { id: 0xFF01, name: "padding", data: &[0x00, 0x00] },
+    Extension { id: 0x000A, name: "supported_groups", data: &[0x00, 0x06] },
+    Extension { id: 0x000B, name: "ec_point_formats", data: &[0x01, 0x00] },
+    Extension { id: 0x0023, name: "session_ticket", data: &[] },
+    Extension { id: 0x0010, name: "application_layer_protocol_negotiation", data: &[0x00, 0x06, 0x02, 0x68, 0x32, 0x08, 0x68, 0x74, 0x74, 0x70, 0x2F, 0x31, 0x2E, 0x31] },
+    Extension { id: 0x0005, name: "status_request", data: &[0x00, 0x00] },
+    Extension { id: 0x000D, name: "signature_algorithms", data: &[0x00, 0x0A, 0x04, 0x03, 0x08, 0x04, 0x08, 0x07, 0x08, 0x08, 0x08, 0x09, 0x08, 0x05, 0x08, 0x06, 0x04, 0x01, 0x05, 0x03, 0x06, 0x03] },
+    Extension { id: 0x0033, name: "key_share", data: &[0x00, 0x44, 0x00, 0x1D, 0x00, 0x20] },
+    Extension { id: 0x002B, name: "supported_versions", data: &[0x04, 0x03, 0x04, 0x03, 0x03] },
+    Extension { id: 0x0017, name: "extended_master_secret", data: &[] },
+    Extension { id: 0x001C, name: "record_size_limit", data: &[0x40, 0x01] },
     Extension { id: 0x002C, name: "pre_shared_key", data: &[0x00, 0x00] },
-    Extension { id: 0x002D, name: "signed_certificate_timestamp", data: &[0x00, 0x00] },
+    Extension { id: 0xFF01, name: "renegotiation_info", data: &[0x01] },
+    Extension { id: 0x0015, name: "padding", data: &[] },
 ];
 
 const FIREFOX_121_CURVES: [NamedCurve; 5] = [
@@ -263,17 +260,17 @@ const FIREFOX_121_CURVES: [NamedCurve; 5] = [
 
 const FIREFOX_121_SIGS: [SignatureScheme; 12] = [
     SignatureScheme { id: 0x0403, name: "ecdsa_secp256r1_sha256" },
-    SignatureScheme { id: 0x0401, name: "ecdsa_secp256r1_sha256" },
-    SignatureScheme { id: 0x0501, name: "ecdsa_secp384r1_sha384" },
-    SignatureScheme { id: 0x0503, name: "ecdsa_secp521r1_sha512" },
     SignatureScheme { id: 0x0804, name: "rsa_pss_rsae_sha256" },
-    SignatureScheme { id: 0x0805, name: "rsa_pss_rsae_sha384" },
-    SignatureScheme { id: 0x0806, name: "rsa_pss_rsae_sha512" },
     SignatureScheme { id: 0x0807, name: "rsa_pkcs1_sha256" },
-    SignatureScheme { id: 0x0808, name: "rsa_pkcs1_sha384" },
+    SignatureScheme { id: 0x0806, name: "rsa_pss_rsae_sha512" },
+    SignatureScheme { id: 0x0805, name: "rsa_pss_rsae_sha384" },
     SignatureScheme { id: 0x0809, name: "rsa_pkcs1_sha512" },
+    SignatureScheme { id: 0x0808, name: "rsa_pkcs1_sha384" },
+    SignatureScheme { id: 0x0201, name: "rsa_pkcs1_sha1" },
+    SignatureScheme { id: 0x0603, name: "ecdsa_secp521r1_sha512" },
+    SignatureScheme { id: 0x0503, name: "ecdsa_secp384r1_sha384" },
+    SignatureScheme { id: 0x0401, name: "ecdsa_sha1" },
     SignatureScheme { id: 0x0701, name: "ed25519" },
-    SignatureScheme { id: 0x0702, name: "ed448" },
 ];
 
 // ============================================================================
@@ -318,7 +315,7 @@ mod tests {
         let profile = &*CHROME_120;
         assert_eq!(profile.name, "Chrome120Linux");
         assert_eq!(profile.ciphers.len(), 16);
-        assert_eq!(profile.curves.len(), 7);
+        assert_eq!(profile.curves.len(), 5);
         assert_eq!(profile.ja3_fingerprint.len(), 150);
     }
 

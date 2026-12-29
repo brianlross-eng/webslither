@@ -3,3 +3,4 @@ bazel-*
 node_modules/
 dist/
 *.log
+git-push.sh

@@ -41,6 +41,8 @@ pub struct Page {
     pub cookies: Vec<CookieInfo>,
     /// JavaScript engine for evaluation
     js_engine: crate::js::engine::JsEngine,
+    /// Navigator profile to inject (e.g. "chrome_120", "firefox_121")
+    pub navigator_profile: String,
 }
 
 impl Page {
@@ -51,7 +53,17 @@ impl Page {
         let headers = Vec::new();
         let cookies = Vec::new();
 
-        Page::new_from_parts(html, url, status, status_text, headers, cookies)
+        Page::new_from_parts(html, url, status, status_text, headers, cookies, "chrome_120".to_string())
+    }
+
+    /// Create a new Page from raw HTML with a specific navigator profile
+    pub fn from_html_with_profile(html: String, url: String, navigator_profile: String) -> Page {
+        let status = 200u16;
+        let status_text = "OK".to_string();
+        let headers = Vec::new();
+        let cookies = Vec::new();
+
+        Page::new_from_parts(html, url, status, status_text, headers, cookies, navigator_profile)
     }
 
     /// Create a Page from an HTTP response
@@ -66,7 +78,7 @@ impl Page {
             _ => "Unknown",
         }.to_string();
 
-        Page::new_from_parts(html_str, url, status, status_text, headers, cookies)
+        Page::new_from_parts(html_str, url, status, status_text, headers, cookies, "chrome_120".to_string())
     }
 
     /// Internal constructor from parsed parts.
@@ -82,7 +94,7 @@ impl Page {
     /// Belt and braces: the parser itself is iterative (O(1) native stack
     /// in tree depth) and every walker is depth-capped, so even the inline
     /// fallback below is stack-safe on a 2 MB caller.
-    fn new_from_parts(html: String, url: String, status: u16, status_text: String, headers: Vec<(String, String)>, cookies: Vec<crate::http::types::Cookie>) -> Page {
+    fn new_from_parts(html: String, url: String, status: u16, status_text: String, headers: Vec<(String, String)>, cookies: Vec<crate::http::types::Cookie>, navigator_profile: String) -> Page {
         let cookie_infos: Vec<CookieInfo> = cookies.iter().map(|c| CookieInfo {
             name: c.name.clone(),
             value: c.value.clone(),
@@ -96,12 +108,13 @@ impl Page {
         // Browser::fetch has no catch_unwind around this, so a panic here
         // kills the process.
         let html_for_worker = html.clone();
+        let url_for_worker = url.clone();
         let (dom, text, title, links, forms) =
             match std::thread::Builder::new()
                 .stack_size(crate::dom::PARSE_STACK_SIZE)
                 .spawn(move || {
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        parse_and_extract(&html_for_worker)
+                        parse_and_extract(&html_for_worker, &url_for_worker)
                     }))
                 }) {
                 Ok(handle) => match handle.join() {
@@ -109,9 +122,9 @@ impl Page {
                     // (worker panicked inside catch_unwind, or died outside
                     // it) falls back to inline execution on this thread.
                     Ok(Ok(result)) => result,
-                    _ => parse_and_extract(&html),
+                    _ => parse_and_extract(&html, &url),
                 },
-                Err(_) => parse_and_extract(&html),
+                Err(_) => parse_and_extract(&html, &url),
             };
 
         Page {
@@ -127,6 +140,7 @@ impl Page {
             forms,
             cookies: cookie_infos,
             js_engine: crate::js::engine::JsEngine::new(),
+            navigator_profile,
         }
     }
 
@@ -189,8 +203,8 @@ impl Page {
 
     /// Evaluate JavaScript on this page
     pub fn evaluate(&mut self, js_code: &str) -> crate::js::engine::JsResult {
-        // First inject navigator/fingerprint
-        let injection = crate::js::navigator::full_injection_script("chrome_120");
+        // First inject navigator/fingerprint matching the browser's profile
+        let injection = crate::js::navigator::full_injection_script(&self.navigator_profile);
         let code = format!("{}\n{}", injection, js_code);
         self.js_engine.evaluate(&code)
     }
@@ -203,24 +217,59 @@ impl Page {
         }
     }
 
-    /// Execute all inline <script> tags on this page
+    /// Execute all inline <script> tags on this page.
     pub fn execute_scripts(&mut self) -> crate::js::engine::JsResult {
+        self.execute_scripts_with(Vec::new())
+    }
+
+    /// Execute inline scripts AND fetch + evaluate every <script src="...">
+    /// before them. `fetcher` resolves a script URL to its source text
+    /// (None = fetch failed, script skipped). External scripts run in
+    /// document order interleaved with inline ones, like a real browser.
+    pub fn execute_scripts_fetching<F>(&mut self, mut fetcher: F) -> crate::js::engine::JsResult
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        let srcs = crate::js::engine::extract_script_srcs_from_dom(&self.dom);
+        let external: Vec<String> = srcs.iter()
+            .filter_map(|src| fetcher(src))
+            .collect();
+        self.execute_scripts_with(external)
+    }
+
+    /// Shared implementation: evaluate external scripts (already fetched)
+    /// then inline scripts. Results accumulate in a Vec and join once at the
+    /// end — the old code cloned the whole accumulated string per script,
+    /// O(n²) on pages with many scripts.
+    pub fn execute_scripts_with(&mut self, external: Vec<String>) -> crate::js::engine::JsResult {
         let scripts = crate::js::engine::extract_scripts_from_dom(&self.dom);
-        if scripts.is_empty() {
+        if scripts.is_empty() && external.is_empty() {
             return crate::js::engine::JsResult::Ok(String::new());
         }
 
-        let mut result = crate::js::engine::JsResult::Ok(String::new());
         let mut last_err: Option<String> = None;
-
-        let injection = crate::js::navigator::full_injection_script("chrome_120");
-
-        let mut combined = String::new();
-        if let crate::js::engine::JsResult::Ok(ref s) = result {
-            combined.push_str(s);
-        }
+        let injection = crate::js::navigator::full_injection_script(&self.navigator_profile);
+        let mut outputs: Vec<String> = Vec::new();
+        let mut any_ok = false;
 
         const MAX_SCRIPT_SIZE: usize = 200_000; // 200 KB per script
+
+        // External scripts first (they typically define globals inline code uses)
+        for code in external {
+            if code.len() > MAX_SCRIPT_SIZE {
+                continue;
+            }
+            let full = format!("{}{}", injection, code);
+            match self.js_engine.evaluate(&full) {
+                crate::js::engine::JsResult::Ok(val) => {
+                    any_ok = true;
+                    if !val.is_empty() {
+                        outputs.push(val);
+                    }
+                }
+                crate::js::engine::JsResult::Err(e) => last_err = Some(e),
+            }
+        }
 
         for script in scripts {
             if script.len() > MAX_SCRIPT_SIZE {
@@ -231,34 +280,26 @@ impl Page {
 
             match self.js_engine.evaluate(&code) {
                 crate::js::engine::JsResult::Ok(val) => {
-                    let new_combined = combined.clone();
-                    let mut result_str = new_combined;
-                    if !result_str.is_empty() {
-                        result_str.push('\n');
+                    any_ok = true;
+                    if !val.is_empty() {
+                        outputs.push(val);
                     }
-                    result_str.push_str(&val);
-                    result = crate::js::engine::JsResult::Ok(result_str.clone());
-                    combined = result_str;
                 }
                 crate::js::engine::JsResult::Err(e) => {
                     // Real-browser semantics: a script that throws does not
-                    // stop the scripts after it. The old code broke here, so
-                    // one panicking script silently dropped every later
-                    // script on the page (Amazon's 90 inline scripts died
-                    // after the first failure). Record the error and continue.
+                    // stop the scripts after it. Record the error and continue.
                     last_err = Some(e);
                 }
             }
         }
 
-        if let Some(e) = last_err {
-            // Surface the last failure only when nothing succeeded at all.
-            if combined.is_empty() {
-                result = crate::js::engine::JsResult::Err(e);
+        if !any_ok {
+            if let Some(e) = last_err {
+                return crate::js::engine::JsResult::Err(e);
             }
         }
 
-        result
+        crate::js::engine::JsResult::Ok(outputs.join("\n"))
     }
 
     /// Get captured cookies from JS execution
@@ -302,11 +343,11 @@ impl Page {
 /// be spawned): the parser is iterative and the walkers are depth-capped
 /// (page.rs MAX_EXTRACT_DEPTH = 1000, dom WALK_DEPTH = 3_001), so this is
 /// stack-safe on any caller stack size.
-fn parse_and_extract(html: &str) -> (DomNode, String, Option<String>, Vec<LinkInfo>, Vec<FormInfo>) {
+fn parse_and_extract(html: &str, base_url: &str) -> (DomNode, String, Option<String>, Vec<LinkInfo>, Vec<FormInfo>) {
     let dom = parse_html(html);
     let text = extract_text(&dom);
     let title = extract_title(&dom, 0);
-    let links = extract_links(&dom, 0);
+    let links = extract_links(&dom, 0, base_url);
     let forms = extract_forms(&dom, 0);
     (dom, text, title, links, forms)
 }
@@ -326,6 +367,7 @@ pub struct LinkInfo {
 pub struct FormInfo {
     pub action: String,
     pub method: String,
+    pub enctype: String,
     pub fields: Vec<FieldInfo>,
 }
 
@@ -369,12 +411,16 @@ fn extract_title(node: &DomNode, depth: usize) -> Option<String> {
     None
 }
 
-/// Extract links from DOM
-fn extract_links(node: &DomNode, depth: usize) -> Vec<LinkInfo> {
+/// Extract links from DOM. `base_url` is the page URL; a link is external
+/// when its href is an absolute URL whose origin (scheme + host[:port])
+/// differs from the page's. Relative links and same-origin absolute links
+/// are internal.
+fn extract_links(node: &DomNode, depth: usize, base_url: &str) -> Vec<LinkInfo> {
     if depth > MAX_EXTRACT_DEPTH {
         return Vec::new();
     }
     let mut links = Vec::new();
+    let page_origin = extract_origin(base_url);
 
     if let NodeType::Element { name, attributes } = &node.node_type {
         if name == "a" {
@@ -388,7 +434,11 @@ fn extract_links(node: &DomNode, depth: usize) -> Vec<LinkInfo> {
 
             let link_text = extract_text(node);
 
-            let is_external = href.starts_with("http://") || href.starts_with("https://");
+            let is_external = if href.starts_with("http://") || href.starts_with("https://") {
+                extract_origin(&href) != page_origin
+            } else {
+                false
+            };
 
             if !href.is_empty() {
                 links.push(LinkInfo {
@@ -401,11 +451,19 @@ fn extract_links(node: &DomNode, depth: usize) -> Vec<LinkInfo> {
     }
 
     for child in &node.children {
-        let child_links = extract_links(child, depth + 1);
+        let child_links = extract_links(child, depth + 1, base_url);
         links.extend(child_links);
     }
 
     links
+}
+
+/// Extract the origin (scheme://host[:port]) from a URL, if present.
+fn extract_origin(url: &str) -> Option<String> {
+    let scheme_end = url.find("://")?;
+    let rest = &url[scheme_end + 3..];
+    let host_end = rest.find('/').unwrap_or(rest.len());
+    Some(url[..scheme_end + 3 + host_end].to_string())
 }
 
 /// Extract forms from DOM
@@ -419,6 +477,7 @@ fn extract_forms(node: &DomNode, depth: usize) -> Vec<FormInfo> {
         if name == "form" {
             let mut action = String::new();
             let mut method = "GET".to_string();
+            let mut enctype = "application/x-www-form-urlencoded".to_string();
 
             for attr in attributes {
                 if attr.name == "action" {
@@ -427,6 +486,9 @@ fn extract_forms(node: &DomNode, depth: usize) -> Vec<FormInfo> {
                 if attr.name == "method" {
                     method = attr.value.clone();
                 }
+                if attr.name.eq_ignore_ascii_case("enctype") && !attr.value.is_empty() {
+                    enctype = attr.value.clone();
+                }
             }
 
             let fields = extract_form_fields(node, depth);
@@ -434,6 +496,7 @@ fn extract_forms(node: &DomNode, depth: usize) -> Vec<FormInfo> {
             forms.push(FormInfo {
                 action,
                 method,
+                enctype,
                 fields,
             });
         }
@@ -447,7 +510,14 @@ fn extract_forms(node: &DomNode, depth: usize) -> Vec<FormInfo> {
     forms
 }
 
-/// Extract form fields from DOM
+/// Extract form fields from DOM.
+///
+/// Honors checked/selected state and option values:
+/// - checkbox/radio inputs are only included when checked
+/// - select expands to its options; the selected option's value is used
+///   (first option if none selected), or all selected options when multiple
+/// - textarea value comes from its text content
+/// - disabled fields are skipped
 fn extract_form_fields(node: &DomNode, depth: usize) -> Vec<FieldInfo> {
     if depth > MAX_EXTRACT_DEPTH {
         return Vec::new();
@@ -456,29 +526,97 @@ fn extract_form_fields(node: &DomNode, depth: usize) -> Vec<FieldInfo> {
 
     if let NodeType::Element { ref name, ref attributes } = node.node_type {
         let tag = name.clone();
-        if tag == "input" || tag == "textarea" || tag == "select" {
-            let mut field_name = String::new();
-            let mut field_value = String::new();
-            let mut field_type = "text".to_string();
+        let has_attr = |attr_name: &str| attributes.iter().any(|a| a.name.eq_ignore_ascii_case(attr_name));
+        let get_attr = |attr_name: &str| attributes.iter()
+            .find(|a| a.name.eq_ignore_ascii_case(attr_name))
+            .map(|a| a.value.clone());
 
-            for attr in attributes {
-                if attr.name == "name" {
-                    field_name = attr.value.clone();
+        if has_attr("disabled") {
+            // Disabled fields are not submitted.
+        } else if tag == "input" {
+            let field_name = get_attr("name").unwrap_or_default();
+            let field_type = get_attr("type").unwrap_or_else(|| "text".to_string());
+            let field_type_lower = field_type.to_lowercase();
+
+            // checkbox/radio only submit when checked
+            let is_toggle = field_type_lower == "checkbox" || field_type_lower == "radio";
+            if is_toggle && !has_attr("checked") {
+                // not submitted
+            } else {
+                let mut field_value = get_attr("value").unwrap_or_default();
+                if is_toggle && field_value.is_empty() {
+                    // Default value per HTML spec when no value attribute
+                    field_value = "on".to_string();
                 }
-                if attr.name == "value" {
-                    field_value = attr.value.clone();
-                }
-                if attr.name == "type" {
-                    field_type = attr.value.clone();
-                }
+                fields.push(FieldInfo {
+                    name: field_name,
+                    value: field_value,
+                    tag,
+                    field_type,
+                });
             }
-
+        } else if tag == "textarea" {
+            let field_name = get_attr("name").unwrap_or_default();
+            // Textarea value is its text content, not a value attribute
+            let field_value = extract_text(node);
             fields.push(FieldInfo {
                 name: field_name,
                 value: field_value,
                 tag,
-                field_type,
+                field_type: "textarea".to_string(),
             });
+        } else if tag == "select" {
+            let field_name = get_attr("name").unwrap_or_default();
+            let multiple = has_attr("multiple");
+
+            // Collect options: value attribute or text content
+            let mut options: Vec<(String, bool)> = Vec::new(); // (value, selected)
+            for child in &node.children {
+                if let NodeType::Element { name: child_name, attributes: child_attrs } = &child.node_type {
+                    if child_name == "option" {
+                        let opt_value = child_attrs.iter()
+                            .find(|a| a.name.eq_ignore_ascii_case("value"))
+                            .map(|a| a.value.clone())
+                            .unwrap_or_else(|| extract_text(child).trim().to_string());
+                        let selected = child_attrs.iter()
+                            .any(|a| a.name.eq_ignore_ascii_case("selected"));
+                        options.push((opt_value, selected));
+                    }
+                }
+            }
+
+            if multiple {
+                // Include all selected options; if none selected, include all
+                let selected: Vec<&(String, bool)> = options.iter().filter(|(_, s)| *s).collect();
+                if selected.is_empty() {
+                    for (value, _) in &options {
+                        fields.push(FieldInfo {
+                            name: field_name.clone(),
+                            value: value.clone(),
+                            tag: "select".to_string(),
+                            field_type: "select-multiple".to_string(),
+                        });
+                    }
+                } else {
+                    for (value, _) in selected {
+                        fields.push(FieldInfo {
+                            name: field_name.clone(),
+                            value: value.clone(),
+                            tag: "select".to_string(),
+                            field_type: "select-multiple".to_string(),
+                        });
+                    }
+                }
+            } else if !options.is_empty() {
+                // Single-select: use the selected option, or the first one
+                let chosen = options.iter().find(|(_, s)| *s).unwrap_or(&options[0]);
+                fields.push(FieldInfo {
+                    name: field_name,
+                    value: chosen.0.clone(),
+                    tag: "select".to_string(),
+                    field_type: "select".to_string(),
+                });
+            }
         }
     }
 

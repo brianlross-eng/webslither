@@ -78,12 +78,13 @@ impl Browser {
     pub fn with_profile(profile_name: &str) -> Browser {
         let profile = crate::profiles::get_profile(profile_name)
             .unwrap_or_else(|| chrome_120_linux());
+        let headers = generate_headers(profile.profile_type);
         Browser {
             client: HttpClient::new(profile),
             cookie_jar: CookieJar::new(),
             js_engine: JsEngine::new(),
             profile_name: profile_name.to_string(),
-            user_agent: profile.name.clone(),
+            user_agent: headers.user_agent,
             verbose: false,
             current_url: None,
             last_forms: Vec::new(),
@@ -92,12 +93,13 @@ impl Browser {
 
     /// Create a new Browser with custom fingerprint profile
     pub fn with_custom_profile(profile: &'static crate::profiles::FingerprintProfile) -> Browser {
+        let headers = generate_headers(profile.profile_type);
         Browser {
             client: HttpClient::new(profile),
             cookie_jar: CookieJar::new(),
             js_engine: JsEngine::new(),
             profile_name: profile.name.to_string(),
-            user_agent: profile.name.clone(),
+            user_agent: headers.user_agent,
             verbose: false,
             current_url: None,
             last_forms: Vec::new(),
@@ -108,6 +110,11 @@ impl Browser {
     /// on the next request. CookieJar::add_cookie dedups by (domain, name),
     /// so repeated syncs replace values instead of growing either jar.
     fn sync_browser_jar_to_client(&mut self) {
+        // Skip the deep clone entirely when the browser jar is empty —
+        // the old code cloned every cookie on every fetch.
+        if self.cookie_jar.cookies.is_empty() {
+            return;
+        }
         for dc in &self.cookie_jar.cookies {
             for cookie in &dc.cookies {
                 self.client.cookie_jar.add_cookie(cookie.clone());
@@ -117,6 +124,9 @@ impl Browser {
 
     /// Copy every client-jar cookie into the browser jar (Set-Cookie results).
     fn sync_client_jar_to_browser(&mut self) {
+        if self.client.cookie_jar.cookies.is_empty() {
+            return;
+        }
         for dc in &self.client.cookie_jar.cookies {
             for cookie in &dc.cookies {
                 self.cookie_jar.add_cookie(cookie.clone());
@@ -134,20 +144,15 @@ impl Browser {
         // Sync browser jar cookies into client jar so they get sent on this request
         self.sync_browser_jar_to_client();
 
-        // Build request with fingerprint headers
-        let profile = crate::profiles::get_profile(&self.profile_name)
-            .unwrap_or_else(|| chrome_120_linux());
-        let _http_headers = generate_headers(profile.profile_type);
-
-        // Send request
+        // Use the client's profile directly (no re-lookup by name)
         let response = self.client.get(url.clone()).map_err(|e| BrowserError::HttpError(e.to_string()))?;
 
         // Store cookies — merge from client jar (which was updated during the request)
         self.sync_client_jar_to_browser();
 
-        // Parse the HTML into a Page
+        // Parse the HTML into a Page — use response.url (final URL after redirects)
         let html = String::from_utf8_lossy(&response.body).to_string();
-        let mut page = Page::from_html(html, url.clone());
+        let mut page = Page::from_html_with_profile(html, response.url.clone(), self.navigator_profile_name());
         // Attach response metadata
         page.status = response.status.code;
         page.status_text = response.status.reason.to_string();
@@ -161,11 +166,12 @@ impl Browser {
             }
         }).collect();
 
-        // Execute inline scripts to handle challenge pages
-        page.execute_scripts();
+        // Execute scripts (external src= fetched first, then inline) to
+        // handle challenge pages
+        self.run_page_scripts(&mut page);
 
-        // Track navigation state
-        self.current_url = Some(page.url.clone());
+        // Track navigation state — use the final URL from the response
+        self.current_url = Some(response.url.clone());
         self.last_forms = page.forms.clone();
 
         Ok(page)
@@ -203,7 +209,9 @@ impl Browser {
     /// Submit a form by index from the last fetched page.
     /// Overrides replace or add field values by name.
     pub fn submit_form(&mut self, form_index: usize, overrides: HashMap<String, String>) -> Result<Page, BrowserError> {
-        let form = self.last_forms.get(form_index)
+        // Clone the form up front: the borrow of self.last_forms must end
+        // before sync_browser_jar_to_client() takes &mut self.
+        let form = self.last_forms.get(form_index).cloned()
             .ok_or_else(|| BrowserError::NotFound(format!("Form index {} not found (have {} forms)", form_index, self.last_forms.len())))?;
 
         // Resolve action URL against current page
@@ -237,11 +245,14 @@ impl Browser {
                 .unwrap_or_else(|| field.value.clone());
             pairs.push((field.name.clone(), value));
         }
-        // Add override fields not already in the form
-        for (key, value) in &overrides {
-            if !pairs.iter().any(|(k, _)| k == key) {
-                pairs.push((key.clone(), value.clone()));
-            }
+        // Add override fields not already in the form. Sorted by key so
+        // field order is deterministic across runs (HashMap order varies).
+        let mut extra_keys: Vec<&String> = overrides.keys()
+            .filter(|key| !pairs.iter().any(|(k, _)| k == *key))
+            .collect();
+        extra_keys.sort();
+        for key in extra_keys {
+            pairs.push((key.clone(), overrides[key].clone()));
         }
 
         let method_upper = form.method.to_uppercase();
@@ -256,7 +267,7 @@ impl Browser {
             let url = format!("{}{}{}", action_url, sep, query);
             self.fetch(url)
         } else {
-            // POST/PUT/PATCH: send form data as application/x-www-form-urlencoded body
+            // POST/PUT/PATCH: send form data with the form's enctype
             let body: String = pairs.iter()
                 .map(|(k, v)| format!("{}={}", url_encode(k), url_encode(v)))
                 .collect::<Vec<_>>()
@@ -266,17 +277,20 @@ impl Browser {
             // does for GET — otherwise browser-jar-only cookies are missed.
             self.sync_browser_jar_to_client();
 
-            let request = crate::http::types::Request::post(action_url.clone())
+            let mut request = crate::http::types::Request::post(action_url.clone())
                 .with_body(body.into_bytes());
+            // Honor the form's enctype (default urlencoded; multipart/text-plain
+            // get their own Content-Type).
+            request = request.with_extra_header("Content-Type", &form.enctype);
             let response = self.client.send(request)
                 .map_err(|e| BrowserError::HttpError(e.to_string()))?;
 
             // Merge cookies from client jar into browser jar
             self.sync_client_jar_to_browser();
 
-            // Build page from response
+            // Build page from response — use response.url (final URL after redirects)
             let html = String::from_utf8_lossy(&response.body).to_string();
-            let mut page = Page::from_html(html, action_url);
+            let mut page = Page::from_html_with_profile(html, response.url.clone(), self.navigator_profile_name());
             page.status = response.status.code;
             page.status_text = response.status.reason.to_string();
             page.headers = response.headers;
@@ -288,31 +302,150 @@ impl Browser {
                     path: c.path.clone(),
                 }
             }).collect();
-            page.execute_scripts();
+            self.run_page_scripts(&mut page);
 
-            // Track navigation state
-            self.current_url = Some(page.url.clone());
+            // Track navigation state — use final URL from response
+            self.current_url = Some(response.url.clone());
             self.last_forms = page.forms.clone();
 
             Ok(page)
         }
     }
 
-    /// Fetch with custom options
-    pub fn fetch_with(&mut self, url: String, _options: FetchOptions) -> Result<Page, BrowserError> {
-        self.fetch(url)
+    /// Fetch with custom options — honours method, headers, body, timeout, redirects
+    pub fn fetch_with(&mut self, url: String, options: FetchOptions) -> Result<Page, BrowserError> {
+        // Validate URL
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            return Err(BrowserError::InvalidUrl(url));
+        }
+
+        // Apply timeout if specified
+        if let Some(timeout) = options.timeout_ms {
+            self.client.timeout_ms = timeout;
+        }
+
+        // Apply redirect settings
+        self.client.follow_redirects = options.follow_redirects;
+
+        // Sync browser jar cookies into client jar
+        self.sync_browser_jar_to_client();
+
+        // Build request from options
+        let method = match options.method.to_uppercase().as_str() {
+            "POST" => crate::http::types::Method::Post,
+            "PUT" => crate::http::types::Method::Put,
+            "DELETE" => crate::http::types::Method::Delete,
+            "PATCH" => crate::http::types::Method::Patch,
+            "HEAD" => crate::http::types::Method::Head,
+            "OPTIONS" => crate::http::types::Method::Options,
+            _ => crate::http::types::Method::Get,
+        };
+
+        let mut request = crate::http::types::Request {
+            method,
+            url: url.clone(),
+            version: crate::http::types::HttpVersion::Http11,
+            headers: self.client.build_request_headers(),
+            body: options.body.unwrap_or_default(),
+            redirects: options.follow_redirects,
+            follow_count: 0,
+            max_redirects: self.client.max_redirects,
+            extra_headers: Vec::new(),
+        };
+
+        // Apply custom headers: User-Agent overrides the profile UA; all
+        // other custom headers go as extra headers emitted verbatim by send().
+        for (name, value) in &options.headers {
+            if name.eq_ignore_ascii_case("user-agent") {
+                request.headers.user_agent = value.clone();
+            } else {
+                request.extra_headers.push((name.clone(), value.clone()));
+            }
+        }
+
+        let response = self.client.send(request).map_err(|e| BrowserError::HttpError(e.to_string()))?;
+
+        // Store cookies
+        self.sync_client_jar_to_browser();
+
+        // Parse the HTML into a Page — use profile-aware navigator injection
+        let html = String::from_utf8_lossy(&response.body).to_string();
+        let mut page = Page::from_html_with_profile(html, response.url.clone(), self.navigator_profile_name());
+        page.status = response.status.code;
+        page.status_text = response.status.reason.to_string();
+        page.headers = response.headers;
+        page.cookies = response.cookies.iter().map(|c| {
+            CookieInfo {
+                name: c.name.clone(),
+                value: c.value.clone(),
+                domain: c.domain.clone(),
+                path: c.path.clone(),
+            }
+        }).collect();
+
+        self.run_page_scripts(&mut page);
+
+        self.current_url = Some(response.url.clone());
+        self.last_forms = page.forms.clone();
+
+        Ok(page)
     }
 
     /// Close the browser and clean up resources
     pub fn close(&mut self) {
         self.js_engine.close();
         self.cookie_jar.clear();
+        self.client.cookie_jar.clear();
     }
 
     /// Set verbose logging
     pub fn with_verbose(mut self, verbose: bool) -> Browser {
         self.verbose = verbose;
         self
+    }
+
+    /// Get the navigator profile name for JS injection (e.g. "chrome_120", "firefox_121")
+    fn navigator_profile_name(&self) -> String {
+        match self.profile_name.as_str() {
+            "chrome_121" | "Chrome121Linux" => "chrome_121".to_string(),
+            "firefox_121" | "Firefox121Linux" => "firefox_121".to_string(),
+            "firefox_122" | "Firefox122Linux" => "firefox_122".to_string(),
+            _ => "chrome_120".to_string(),
+        }
+    }
+
+    /// Fetch external <script src="..."> resources for a page, then evaluate
+    /// them plus the inline scripts (real-browser semantics: src= scripts
+    /// actually run). Fetch failures are skipped silently. Capped at
+    /// MAX_EXTERNAL_SCRIPTS per page so a script-heavy page can't stall fetch.
+    fn run_page_scripts(&mut self, page: &mut Page) {
+        const MAX_EXTERNAL_SCRIPTS: usize = 20;
+        let srcs = crate::js::engine::extract_script_srcs_from_dom(&page.dom);
+        let mut external = Vec::new();
+        for src in srcs.iter().take(MAX_EXTERNAL_SCRIPTS) {
+            let resolved = resolve_href(&page.url, src);
+            if let Ok(resp) = self.client.get(resolved) {
+                external.push(String::from_utf8_lossy(&resp.body).to_string());
+            }
+        }
+        let _ = page.execute_scripts_with(external);
+    }
+}
+
+/// Resolve an href (absolute URL, absolute path, or relative path) against a
+/// base URL. Shared by navigate(), submit_form() and script-src resolution.
+fn resolve_href(base: &str, href: &str) -> String {
+    if href.starts_with("http://") || href.starts_with("https://") {
+        return href.to_string();
+    }
+    if href.starts_with('/') {
+        let scheme_end = base.find("://").map(|i| i + 3).unwrap_or(0);
+        let domain_end = base[scheme_end..].find('/').map(|i| scheme_end + i).unwrap_or(base.len());
+        return format!("{}{}", &base[..domain_end], href);
+    }
+    match base.rfind('/') {
+        Some(i) => format!("{}{}", &base[..i + 1], href),
+        None => format!("{}/{}", base.trim_end_matches('/'), href),
     }
 }
 
@@ -388,7 +521,6 @@ mod tests {
     #[test]
     fn test_create_browser() {
         let browser = Browser::new();
-        assert_eq!(browser.profile_name, chrome_120_linux().name);
         assert_eq!(browser.profile_name, chrome_120_linux().name);
     }
 
@@ -581,6 +713,7 @@ mod tests {
             crate::page::FormInfo {
                 action: "/post".to_string(),
                 method: "POST".to_string(),
+                enctype: "application/x-www-form-urlencoded".to_string(),
                 fields: vec![
                     crate::page::FieldInfo {
                         name: "username".to_string(),
@@ -628,6 +761,7 @@ mod tests {
             crate::page::FormInfo {
                 action: "/get".to_string(),
                 method: "GET".to_string(),
+                enctype: "application/x-www-form-urlencoded".to_string(),
                 fields: vec![
                     crate::page::FieldInfo {
                         name: "q".to_string(),
