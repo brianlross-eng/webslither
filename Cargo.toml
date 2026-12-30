@@ -13,7 +13,6 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace.dependencies]
-ureq = { version = "3.6", default-features = false, features = ["rustls", "gzip", "charset", "json"] }
 rustls = { version = "0.23", features = ["aws-lc-rs", "tls12"] }
 webpki-roots = "1.0"
 rand = "0.8"
