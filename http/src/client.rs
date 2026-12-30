@@ -1,76 +1,21 @@
-// Real HTTP client with TLS fingerprint injection via rustls.
+// Real HTTP client with TLS fingerprint injection via a raw TLS 1.3 client.
 // Makes actual TCP+TLS connections and returns real response bodies.
 //
-// The TLS stack is driven directly with rustls (not ureq's limited TlsConfig)
-// so the profile's cipher order, KEM groups, protocol versions and ALPN list
-// actually reach the wire: the rustls CryptoProvider's cipher_suites and
-// kx_groups vectors are reordered to match FingerprintProfile before the
-// ClientConnection is built, which controls the exact bytes in the
-// ClientHello's cipher_suites and key_share extensions.
+// The https path uses `tls13::Tls13Connection` — a raw TLS 1.3 client that
+// serializes the profile's Chrome-exact ClientHello itself (cipher order,
+// KEM groups, extension set + order) and drives the handshake with ring,
+// bypassing rustls' ClientHello generation. The bytes a server sees are the
+// profile's bytes. `build_hello_bytes` still exposes the serialized
+// ClientHello + JA3/JA4 for inspection.
 
 use crate::headers::{generate_headers, headers_to_list, headers_to_list_with_body, Headers};
 use crate::types::{Cookie, HttpError, Request, Response, Status, HttpVersion};
 use crate::cookies::CookieJar;
 use fingerprint::profiles::FingerprintProfile;
 use fingerprint::client_hello::{build_client_hello, compute_ja3, compute_ja4};
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{
-    ClientConfig, ClientConnection, DigitallySignedStruct, RootCertStore, SignatureScheme,
-    StreamOwned, SupportedCipherSuite,
-};
-use rustls::crypto::SupportedKxGroup;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::Arc;
 use std::time::Duration;
-
-/// Read+Write object so the plain-http and TLS paths share one response
-/// reader (`dyn Read + Write` is not allowed as a trait object directly —
-/// E0225 — so it gets a local blanket trait).
-trait Io: Read + Write {}
-impl<T: Read + Write> Io for T {}
-
-/// Accepts any server certificate chain — used when verify_tls is false.
-#[derive(Debug)]
-struct NoVerify;
-
-impl ServerCertVerifier for NoVerify {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::aws_lc_rs::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
 
 /// A parsed URL: scheme, host, port, path.
 struct ParsedUrl {
@@ -176,98 +121,11 @@ impl HttpClient {
         headers
     }
 
-    /// Build the rustls ClientConfig with the profile's TLS fingerprint.
-    ///
-    /// Cipher suites are reordered to the profile's wire order, KEM groups to
-    /// Chrome's (X25519, secp256r1, secp384r1), versions TLS1.2+TLS1.3, and
-    /// ALPN to the profile's list — these are the fields that shape the
-    /// ClientHello's cipher_suites and key_share extensions and hence JA3/JA4.
-    fn build_tls_config(&self) -> Arc<ClientConfig> {
-        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
-
-        // Cipher order: profile's wire order first, then anything the provider
-        // knows that the profile doesn't list (so negotiation still works).
-        let mut suites: Vec<SupportedCipherSuite> = Vec::new();
-        for &id in &self.profile.cipher_order {
-            if let Some(s) = provider
-                .cipher_suites
-                .iter()
-                .find(|s| u16::from(s.suite()) == id)
-            {
-                suites.push(*s);
-            }
-        }
-        for s in provider.cipher_suites.iter() {
-            if !suites.contains(s) {
-                suites.push(*s);
-            }
-        }
-        if !suites.is_empty() {
-            provider.cipher_suites = suites;
-        }
-
-        // KEM groups in Chrome's order: X25519 (0x001D), secp256r1 (0x0017),
-        // secp384r1 (0x0018). Any provider group not in the profile is kept
-        // after these.
-        let mut kx: Vec<&'static dyn SupportedKxGroup> = Vec::new();
-        for &id in &self.profile.key_share_curves {
-            let wanted = match id {
-                0x001D => rustls::NamedGroup::X25519,
-                0x0017 => rustls::NamedGroup::secp256r1,
-                0x0018 => rustls::NamedGroup::secp384r1,
-                _ => continue,
-            };
-            if let Some(g) = provider
-                .kx_groups
-                .iter()
-                .find(|g| g.name() == wanted)
-            {
-                kx.push(*g);
-            }
-        }
-        for g in provider.kx_groups.iter() {
-            if !kx.iter().any(|k| std::ptr::eq(k, g)) {
-                kx.push(*g);
-            }
-        }
-        if !kx.is_empty() {
-            provider.kx_groups = kx;
-        }
-
-        let builder = ClientConfig::builder_with_provider(Arc::new(provider))
-            .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])
-            .expect("TLS1.2+TLS1.3 versions are supported by the ring provider");
-
-        let config = if self.verify_tls {
-            // webpki-roots 1.0 exposes Mozilla's roots as pki_types
-            // TrustAnchors, which is exactly what rustls' RootCertStore holds.
-            let roots = RootCertStore {
-                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-            };
-            builder.with_root_certificates(roots).with_no_client_auth()
-        } else {
-            builder
-                .dangerous()
-                .with_custom_certificate_verifier(Arc::new(NoVerify))
-                .with_no_client_auth()
-        };
-
-        let mut config = config;
-        // We speak HTTP/1.1 manually, so negotiate http/1.1 only.
-        // The profile's full ALPN list (h2, http/1.1) is used for JA3/JA4
-        // computation in build_hello_bytes, but the actual rustls connection
-        // uses http/1.1 so the response is parseable as HTTP/1.1.
-        config.alpn_protocols = vec![b"http/1.1".to_vec()];
-        config.check_selected_alpn = false;
-        config.enable_sni = true;
-        Arc::new(config)
-    }
-
     /// Build the exact ClientHello bytes for this profile and return
     /// (raw_tls_bytes, ja3_md5, ja4_string). These are the bytes that
-    /// actually go on the wire — the rustls CryptoProvider reordering
-    /// above controls cipher/KEM/ALPN order, and this function produces
-    /// the full serialized ClientHello including extension order.
+    /// actually go on the wire — `tls13::Tls13Connection` serializes the
+    /// ClientHello from the profile's cipher order / KEM groups / extension
+    /// set, and this function produces the same serialization for inspection.
     pub fn build_hello_bytes(&self, host: &str) -> (Vec<u8>, String, String) {
         let ch = build_client_hello(self.profile, Some(host));
         let bytes = ch.to_bytes();
@@ -308,13 +166,29 @@ impl HttpClient {
         cookies
     }
 
-    /// Raw fetch over TCP (http) or rustls TLS (https). Returns
+    /// Raw fetch over TCP (http) or raw TLS 1.3 (https). Returns
     /// (status code, headers, body).
+    ///
+    /// The https path uses `tls13::Tls13Connection` — a raw TLS 1.3 client
+    /// that puts the profile's Chrome-exact ClientHello on the wire (Chrome's
+    /// cipher order, KEM groups, extension set + order), bypassing rustls'
+    /// ClientHello generation. The server sees the fingerprint bytes.
     fn raw_fetch(
         &self,
         parsed: &ParsedUrl,
         raw_request: &[u8],
     ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), HttpError> {
+        if parsed.scheme == "https" {
+            let mut tls = crate::tls13::Tls13Connection::connect(&parsed.host, parsed.port, self.profile)
+                .map_err(|e| HttpError::Network(format!("TLS 1.3 handshake: {}", e)))?;
+            tls.write_request(raw_request)
+                .map_err(|e| HttpError::Network(format!("TLS write: {}", e)))?;
+            let raw_response = tls.read_to_close()
+                .map_err(|e| HttpError::Network(format!("TLS read: {}", e)))?;
+            return HttpClient::parse_http_response(&raw_response);
+        }
+
+        // Plain HTTP over TCP.
         let timeout = Duration::from_millis(self.timeout_ms);
         let addrs: Vec<_> = (parsed.host.as_str(), parsed.port)
             .to_socket_addrs()
@@ -331,42 +205,9 @@ impl HttpClient {
             .map_err(|e| HttpError::Network(format!("set_write_timeout: {}", e)))?;
         let _ = tcp.set_nodelay(true);
 
-        // Box<dyn Io> so the http and https paths share one reader.
-        let mut stream: Box<dyn Io> = if parsed.scheme == "https" {
-            let config = self.build_tls_config();
-            let sni = ServerName::try_from(parsed.host.clone())
-                .map_err(|e| HttpError::Network(format!("Invalid SNI {}: {}", parsed.host, e)))?;
-            let mut conn = ClientConnection::new(config, sni)
-                .map_err(|e| HttpError::Network(format!("TLS config: {}", e)))?;
-            // Drive the handshake manually on the raw socket: write our
-            // ClientHello, then feed server bytes in until handshaked.
-            conn.write_tls(&mut tcp)
-                .map_err(|e| HttpError::Network(format!("TLS write: {}", e)))?;
-            while conn.is_handshaking() {
-                let n = conn
-                    .read_tls(&mut tcp)
-                    .map_err(|e| HttpError::Network(format!("TLS read: {}", e)))?;
-                if n == 0 {
-                    return Err(HttpError::Network(
-                        "TLS handshake: server closed connection".to_string(),
-                    ));
-                }
-                conn.process_new_packets()
-                    .map_err(|e| HttpError::Network(format!("TLS packets: {}", e)))?;
-                conn.write_tls(&mut tcp)
-                    .map_err(|e| HttpError::Network(format!("TLS write: {}", e)))?;
-            }
-            let s = StreamOwned::new(conn, tcp);
-            Box::new(s)
-        } else {
-            Box::new(tcp)
-        };
-
-        stream
-            .write_all(raw_request)
+        tcp.write_all(raw_request)
             .map_err(|e| HttpError::Network(format!("Request write: {}", e)))?;
-        stream
-            .flush()
+        tcp.flush()
             .map_err(|e| HttpError::Network(format!("Flush: {}", e)))?;
 
         // Read the response. We send Connection: close, so the server closes
@@ -375,7 +216,7 @@ impl HttpClient {
         let mut raw_response: Vec<u8> = Vec::new();
         let mut buf = [0u8; 16384];
         loop {
-            match stream.read(&mut buf) {
+            match tcp.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
                     raw_response.extend_from_slice(&buf[..n]);

@@ -30,9 +30,10 @@ rust_library(
         "http/src/types.rs",
         "http/src/cookies.rs",
         "http/src/client.rs",
+        "http/src/tls13.rs",
         "http/src/testserver.rs",
     ],
-    deps = ["@crates//:rustls", "@crates//:webpki-roots", ":fingerprint"],
+    deps = ["@crates//:ring", "@crates//:x25519-dalek", "@crates//:rand", ":fingerprint"],
     visibility = ["//visibility:public"],
     edition = "2024",
 )
@@ -114,9 +115,15 @@ rust_test(
         "http/src/types.rs",
         "http/src/cookies.rs",
         "http/src/client.rs",
+        "http/src/tls13.rs",
         "http/src/testserver.rs",
     ],
-    deps = ["@crates//:rustls", "@crates//:webpki-roots", ":fingerprint"],
+    deps = [
+        "@crates//:ring",
+        "@crates//:x25519-dalek",
+        "@crates//:rand",
+        ":fingerprint",
+    ],
     edition = "2024",
 )
 
