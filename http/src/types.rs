@@ -361,7 +361,7 @@ fn parse_expires(value: &str) -> Option<u64> {
 
     // Try parsing: "Wed, 09 Jun 2021 10:18:14" (RFC 822 with day-of-week)
     if let Some(idx) = date_str.find(", ") {
-        if let Some(ts) = parse_rfc822_with_dow(&date_str[idx + 2..]) {
+        if let Some(ts) = parse_rfc822_no_dow(&date_str[idx + 2..]) {
             return Some(ts);
         }
     }
@@ -403,11 +403,6 @@ fn parse_rfc822_no_dow(s: &str) -> Option<u64> {
     Some(days + (hour as u64) * 3600 + (minute as u64) * 60 + (second as u64))
 }
 
-/// Parse RFC 822 date with day-of-week prefix: "09 Jun 2021 10:18:14"
-fn parse_rfc822_with_dow(s: &str) -> Option<u64> {
-    parse_rfc822_no_dow(s)
-}
-
 /// Convert month abbreviation to number
 fn month_to_num(s: &str) -> Option<u32> {
     match s {
@@ -427,53 +422,38 @@ fn month_to_num(s: &str) -> Option<u32> {
     }
 }
 
-/// Calculate days since Unix epoch (1970-01-01) for a given year/month/day
+/// Calculate days since Unix epoch (1970-01-01) for a given year/month/day.
+/// Uses a closed-form days-from-civil algorithm (Howard Hinnant's algorithm)
+/// instead of a year-by-year loop for O(1) performance.
 fn days_since_epoch(year: u32, month: u32, day: u32) -> u64 {
     // Validate inputs
     if month < 1 || month > 12 || day < 1 || day > 31 {
         return 0;
     }
 
-    // Handle pre-1970 dates
-    if year < 1970 {
-        // Count backwards from 1970-01-01
-        let mut days = 0u64;
-        for y in year..1970 {
-            days += if is_leap_year(y) { 366 } else { 365 };
-        }
-        // Subtract days from Jan 1 of the target year to the given date
-        let month_days = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-        let mut day_offset = 0u64;
-        for m in 1..month {
-            day_offset += month_days[m as usize] as u64;
-            if m == 2 && is_leap_year(year) {
-                day_offset += 1;
-            }
-        }
-        day_offset += (day - 1) as u64;
-        return days.saturating_sub(day_offset);
-    }
+    // Howard Hinnant's days_from_civil algorithm
+    // https://howardhinnant.github.io/date_algorithms.html
+    let y = year as i64;
+    let m = month as i64;
+    let d = day as i64;
 
-    // Days from complete years
-    let mut days = 0u64;
-    for y in 1970..year {
-        days += if is_leap_year(y) { 366 } else { 365 };
-    }
+    let m_adj = m - 3;
+    let y_adj = if m_adj < 0 { y - 1 } else { y };
+    let era = if y_adj >= 0 { y_adj / 400 } else { (y_adj - 399) / 400 };
+    let yoe = y_adj - era * 400;                          // [0, 399]
+    let doy = (153 * m_adj.rem_euclid(12) + 2) / 5 + d - 1; // [0, 365]
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;      // [0, 146096]
+    let days = era * 146097 + doe - 719468;               // days since 1970-01-01
 
-    // Days from complete months in the current year
-    let month_days = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-    for m in 1..month {
-        days += month_days[m as usize] as u64;
-        if m == 2 && is_leap_year(year) {
-            days += 1;
-        }
+    if days < 0 {
+        0
+    } else {
+        days as u64
     }
-
-    // Add remaining days
-    days + (day as u64 - 1)
 }
 
 /// Check if a year is a leap year
+#[allow(dead_code)]
 fn is_leap_year(year: u32) -> bool {
     (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
 }

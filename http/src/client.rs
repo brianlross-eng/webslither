@@ -8,7 +8,7 @@
 // ClientConnection is built, which controls the exact bytes in the
 // ClientHello's cipher_suites and key_share extensions.
 
-use crate::headers::{generate_headers, headers_to_list, Headers};
+use crate::headers::{generate_headers, headers_to_list, headers_to_list_with_body, Headers};
 use crate::types::{Cookie, HttpError, Request, Response, Status, HttpVersion};
 use crate::cookies::CookieJar;
 use fingerprint::profiles::FingerprintProfile;
@@ -478,7 +478,14 @@ impl HttpClient {
     /// jar are handled here.
     pub fn send(&mut self, mut request: Request) -> Result<Response, HttpError> {
         let headers = self.build_request_headers();
-        let header_list = headers_to_list(&headers);
+        // Use headers_to_list_with_body to include Content-Type/Content-Length
+        // for requests with bodies. The caller sets extra_headers with
+        // Content-Type for form submissions.
+        let header_list = if request.body.is_empty() {
+            headers_to_list(&headers)
+        } else {
+            headers_to_list_with_body(&headers, request.body.len(), request.extra_headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.as_str()))
+        };
 
         let mut current_url = request.url.clone();
 
@@ -511,9 +518,6 @@ impl HttpClient {
                 raw.push_str(&format!("{}: {}\r\n", name, value));
             }
             raw.push_str("Connection: close\r\n");
-            if !request.body.is_empty() {
-                raw.push_str(&format!("Content-Length: {}\r\n", request.body.len()));
-            }
             raw.push_str("\r\n");
             let mut raw_request = raw.into_bytes();
             raw_request.extend_from_slice(&request.body);

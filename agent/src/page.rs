@@ -195,12 +195,6 @@ impl Page {
         extract_structured_text(&self.dom)
     }
 
-    /// Get structured content
-    pub fn structured_content(&self) -> StructuredText {
-        // Build structured content on demand from the DOM
-        extract_structured_text(&self.dom)
-    }
-
     /// Evaluate JavaScript on this page
     pub fn evaluate(&mut self, js_code: &str) -> crate::js::engine::JsResult {
         // First inject navigator/fingerprint matching the browser's profile

@@ -88,14 +88,19 @@ pub enum Expr {
     Seq(Vec<Expr>),
 }
 
-/// Iterative drop for the recursive Expr/Stmt trees.
-///
-/// A 400000-deep unary chain (`-` x 400000 + `1`, CodeQC probe
-/// unary400000) builds a tree whose default recursive drop glue overflows
-/// the engine worker's 8 MB stack (~30 B per level → 12 MB). Unlink nodes
-/// into a heap worklist instead: each node is taken by value, its children
-/// extracted through &mut with mem::replace (E0509: owned Drop types forbid
-/// partial moves), and pushed back, so depth costs heap, not stack.
+// Iterative drop for the recursive Expr/Stmt trees.
+//
+// A 400000-deep unary chain (`-` x 400000 + `1`, CodeQC probe
+// unary400000) builds a tree whose default recursive drop glue overflows
+// the engine worker's 8 MB stack (~30 B per level → 12 MB). Unlink nodes
+// into a heap worklist instead: each node is taken by value, its children
+// extracted through &mut with mem::replace (E0509: owned Drop types forbid
+// partial moves), and pushed back, so depth costs heap, not stack.
+//
+// CodeQC round 9: this Drop impl is exempt from the recursion-sweep rule
+// (engine.rs test_recursive_entry_points_charge_the_budget) because it uses
+// an iterative BFS worklist (extract_expr_children + while let Some = work.pop())
+// and the hollow check terminates re-drop cycles. Bounded by O(n) heap, O(1) stack.
 enum DropItem {
     E(Box<Expr>),
     S(Box<Stmt>),

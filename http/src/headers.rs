@@ -125,6 +125,8 @@ pub fn headers_to_list(headers: &Headers) -> Vec<(String, String)> {
     }
     result.push((HEADER_PRIORITY.to_string(), headers.priority.clone()));
     result.push((HEADER_USER_AGENT.to_string(), headers.user_agent.clone()));
+    // Host is set by the caller based on the URL
+    // Connection: close is added by the caller for HTTP/1.1
     result
 }
 
