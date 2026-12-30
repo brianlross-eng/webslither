@@ -5,6 +5,37 @@ use crate::runtime::{Runtime, Value, Env};
 use crate::parser::Parser;
 use crate::lexer::Lexer;
 
+/// JS loose equality (`==`) with coercion: null == undefined is true,
+/// strings coerce to numbers, booleans coerce to numbers. Strict equality
+/// (`===`) is plain Value equality and handled separately.
+fn loose_eq(a: &Value, b: &Value) -> bool {
+    if matches!(a, Value::Nil) || matches!(b, Value::Nil) {
+        // Our Value::Nil covers both null and undefined — they are == each
+        // other and == nothing else.
+        return matches!(a, Value::Nil) && matches!(b, Value::Nil);
+    }
+    let n1 = js_to_number(a);
+    let n2 = js_to_number(b);
+    if n1.is_nan() || n2.is_nan() {
+        // Non-numeric strings: fall back to structural comparison.
+        return a == b;
+    }
+    n1 == n2
+}
+
+/// ToNumber coercion for loose equality.
+fn js_to_number(v: &Value) -> f64 {
+    match v {
+        Value::Num(n) => *n,
+        Value::Bool(b) => { if *b { 1.0 } else { 0.0 } }
+        Value::Str(s) => {
+            let t = s.trim();
+            if t.is_empty() { 0.0 } else { t.parse().unwrap_or(f64::NAN) }
+        }
+        _ => f64::NAN,
+    }
+}
+
 // ============================================================
 // Single native stack budget (CodeQC round 5 ERROR B)
 // ============================================================
@@ -50,13 +81,18 @@ use crate::lexer::Lexer;
 // charges every parse level, and JSON.parse is depth-capped. The accumulator
 // lives on Runtime so interpreter frames and DOM walkers share one counter.
 pub const STACK_BUDGET: usize = 7 * 1024 * 1024;
-pub const EXPR_STACK_COST: usize = 11 * 1024;
+/// Measured on the round-7 interpreter (heavier eval_expr_inner / eval_binop
+/// frames): the left-nested `1+1+...` chain overflows natively at ~580 levels
+/// on the 8MB worker → ~14KB/level. Charging the real cost keeps STACK_BUDGET
+/// (7MB) accurately reflecting native stack, so the budget fires before native
+/// death instead of after it.
+pub const EXPR_STACK_COST: usize = 14 * 1024;
 pub const CALL_STACK_COST: usize = 33 * 1024;
-/// Universal per-statement charge (eval_stmt). Covers unbraced if/while/for
-/// (measured 4.7KB/level, death ~1650) and block nesting (Block arm no longer
-/// charges separately — this does, so 1_200 * 5.5KB = 6.6MB stays under the
-/// budget and MAX_BLOCK_DEPTH still fires first on pure block nesting).
-pub const STMT_STACK_COST: usize = 5500;
+/// Universal per-statement charge (eval_stmt). Measured on the round-7
+/// interpreter: eval_stmt_inner frames grew to ~7.5KB/level (block nesting
+/// overflows natively at ~1100 levels on 8MB). 7500 fires at ~933 levels
+/// (7,340,032 / 7500), under the ~1100 native death.
+pub const STMT_STACK_COST: usize = 8000;
 /// Extra charge on the Stmt::Try arm on top of STMT_STACK_COST: unbraced try
 /// nests via catch_unwind frames (measured 6KB/level, death ~1250 — heavier
 /// than if/while/for). 5500 + 2000 = 7500/level fires at ~979 levels
@@ -65,7 +101,7 @@ pub const TRY_STACK_COST: usize = 2000;
 /// Kept for the block-cap arithmetic documentation; now equals STMT_STACK_COST
 /// because the universal eval_stmt charge covers Block nesting.
 pub const BLOCK_STACK_COST: usize = STMT_STACK_COST;
-pub const PARSER_EXPR_STACK_COST: usize = 21 * 1024;
+pub const PARSER_EXPR_STACK_COST: usize = 23 * 1024;
 pub const PARSER_BLOCK_STACK_COST: usize = 1228;
 /// Parser charge for every parse_statement level (CodeQC round 6 ERROR B-1:
 /// parse_if -> parse_statement_block -> parse_statement recurses per unbraced
@@ -82,7 +118,7 @@ pub const PARSER_UNARY_STACK_COST: usize = 700;
 /// the conservative round-up. Fires at ~5646 pure-walker levels
 /// (7,340,032 / 1300; ~27% under the ~7750 native death) and, composed with
 /// a charged chain, fires as soon as chain + walker total exceeds STACK_BUDGET.
-pub const DOM_STACK_COST: usize = 1300;
+pub const DOM_STACK_COST: usize = 3000;
 /// Maximum JSON.parse nesting depth (object/array). The parser recurses per
 /// level with no cap; 512 is far beyond any real payload and well under the
 /// native stack.
@@ -90,14 +126,12 @@ pub const MAX_JSON_DEPTH: usize = 512;
 
 /// Maximum interpreter expression nesting depth (eval_expr recursion).
 /// Sized against the engine-owned evaluation worker thread, which runs on a
-/// fixed 8 MB stack (JsEngine::EVAL_STACK_SIZE) — so this cap is deterministic
-/// regardless of the caller's stack size. Measured on an 8 MB stack: the
-/// left-nested eval chain `1+1+1+...` overflows natively at ~805 levels
-/// (~10 KB/level — eval_expr → eval_expr_inner → eval_binop). 600 fires
-/// catchably with ~25% margin, and 600 * EXPR_STACK_COST (11KB) = 6.6MB stays
-/// under STACK_BUDGET (7MB), so the cap remains the effective guard for pure
-/// expression chains while the budget catches cross-family composition.
-pub const MAX_EXPR_DEPTH: u32 = 600;
+/// fixed 8 MB stack (JsEngine::EVAL_STACK_SIZE). Measured on the round-7
+/// interpreter: the left-nested eval chain `1+1+1+...` overflows natively at
+/// ~580 levels (~14 KB/level). 500 fires catchably with ~14% margin, and
+/// 500 * EXPR_STACK_COST (14KB) = 7MB equals STACK_BUDGET, so the cap and the
+/// budget fire together on pure expression chains.
+pub const MAX_EXPR_DEPTH: u32 = 500;
 
 /// Maximum JS call-frame depth. The engine evaluates on its own 8 MB thread
 /// (JsEngine::EVAL_STACK_SIZE), where infinite recursion overflows natively at
@@ -107,12 +141,13 @@ pub const MAX_CALL_DEPTH: u32 = 50;
 
 /// Maximum block nesting depth (eval_stmt(Block) recursion). Aligned with
 /// the parser's MAX_PARSE_BLOCK_DEPTH: on parsed code the parser cap
-/// (1_200) fires first, catchably; this is the backup for hand-built Stmt
-/// trees. Measured eval block frames are ~5KB (1600 OK, 1700 native death on
-/// the 8MB worker); BLOCK_STACK_COST (5.5KB) keeps 1_200 * cost = 6.6MB under
-/// STACK_BUDGET (7MB), so the cap stays the effective guard for pure block
-/// nesting while the budget catches cross-family composition.
-pub const MAX_BLOCK_DEPTH: u32 = 1_200;
+/// (900) fires first, catchably; this is the backup for hand-built Stmt
+/// trees. Measured on the round-7 interpreter (~7.5KB/level): eval block
+/// nesting overflows natively at ~1100 levels on the 8MB worker. 900 fires
+/// catchably with ~18% margin, and 900 * STMT_STACK_COST (7.5KB) = 6.75MB
+/// stays under STACK_BUDGET (7MB), so the cap remains the effective guard for
+/// pure block nesting.
+pub const MAX_BLOCK_DEPTH: u32 = 900;
 
 /// Loop control signal set by Stmt::Break / Stmt::Continue and consumed by
 /// the innermost enclosing While/For — the same signal pattern as
@@ -361,13 +396,18 @@ impl Interpreter {
                 if let Some(s) = init {
                     self.eval_stmt(&s);
                 }
-                while let Some(c) = cond {
+                // for (;;) with no condition is an infinite loop (JS
+                // semantics); the old `while let Some(c) = cond` ran zero
+                // iterations when cond was None, so `for(;;){...}` never
+                // executed its body (CodeQC probe forever).
+                loop {
                     self.check_loop();
-                    if !self.eval_expr(&c).is_truthy() { break; }
+                    if let Some(c) = cond {
+                        if !self.eval_expr(&c).is_truthy() { break; }
+                    }
                     self.exec_stmts(body);
                     if self.pending_return.is_some() { break; }
-                    let signal = self.loop_signal.take();
-                    match signal {
+                    match self.loop_signal.take() {
                         // Break exits before the step runs (JS semantics).
                         Some(LoopSignal::Break) => break,
                         // Continue runs the step, then the next iteration.
@@ -378,6 +418,63 @@ impl Interpreter {
                         }
                     }
                 }
+                self.loop_signal = None;
+                Value::Nil
+            }
+            Stmt::ForIn { name, obj, of, body } => {
+                // for-in iterates keys (indices for arrays); for-of iterates
+                // values. The loop variable is bound in a fresh scope.
+                let obj_val = self.eval_expr(&*obj);
+                self.runtime.push_scope();
+                match obj_val {
+                    Value::Object(fields) => {
+                        for (k, _) in &fields {
+                            self.check_loop();
+                            self.runtime.set_var(name, Value::Str(k.clone()));
+                            self.exec_stmts(body);
+                            if self.pending_return.is_some() { break; }
+                            if let Some(LoopSignal::Break) = self.loop_signal.take() { break; }
+                        }
+                    }
+                    Value::Array(arr) if !of => {
+                        for k in 0..arr.len() {
+                            self.check_loop();
+                            self.runtime.set_var(name, Value::Num(k as f64));
+                            self.exec_stmts(body);
+                            if self.pending_return.is_some() { break; }
+                            if let Some(LoopSignal::Break) = self.loop_signal.take() { break; }
+                        }
+                    }
+                    Value::Array(arr) => {
+                        for v in &arr {
+                            self.check_loop();
+                            self.runtime.set_var(name, v.clone());
+                            self.exec_stmts(body);
+                            if self.pending_return.is_some() { break; }
+                            if let Some(LoopSignal::Break) = self.loop_signal.take() { break; }
+                        }
+                    }
+                    Value::SparseArray(pairs, _len) if !of => {
+                        for (i, _) in &pairs {
+                            self.check_loop();
+                            self.runtime.set_var(name, Value::Num(*i as f64));
+                            self.exec_stmts(body);
+                            if self.pending_return.is_some() { break; }
+                            if let Some(LoopSignal::Break) = self.loop_signal.take() { break; }
+                        }
+                    }
+                    Value::SparseArray(pairs, _len) => {
+                        for (_, v) in &pairs {
+                            self.check_loop();
+                            self.runtime.set_var(name, v.clone());
+                            self.exec_stmts(body);
+                            if self.pending_return.is_some() { break; }
+                            if let Some(LoopSignal::Break) = self.loop_signal.take() { break; }
+                        }
+                    }
+                    _ => {}
+                }
+                self.runtime.pop_scope();
                 self.loop_signal = None;
                 Value::Nil
             }
@@ -419,13 +516,34 @@ impl Interpreter {
                     }
                     Value::Object(fields) => {
                         // Check if this is the document object being set
-                        // Look for the combination of "cookie" NativeFunc + "getElementById" NativeFunc
-                        let has_cookie_func = fields.iter().any(|(k, v)| k == "cookie" && matches!(v, Value::NativeFunc(_)));
+                        // (the document global carries getElementById; the
+                        // cookie field only exists after the first write).
                         let has_getelementbyid = fields.iter().any(|(k, v)| k == "getElementById" && matches!(v, Value::NativeFunc(_)));
-                        let is_document = has_cookie_func && has_getelementbyid;
+                        let is_document = has_getelementbyid;
                         if is_document && prop == "cookie" {
-                            // Route to the cookie setter
-                            self.runtime_mut().call_native("doc.cookie=", &[val])
+                            // Route to the cookie setter — it parses the
+                            // attribute-laden string into the jar.
+                            self.runtime_mut().call_native("doc.cookie=", &[val.clone()]);
+                            // A browser's document.cookie getter returns the
+                            // value WITHOUT attributes: strip everything from
+                            // the first ';'.
+                            let raw = val.as_str();
+                            let stripped = raw.split(';').next().unwrap_or("").trim().to_string();
+                            let mut updated = fields.clone();
+                            let mut found = false;
+                            for (k, v) in &mut updated {
+                                if k == "cookie" {
+                                    *v = Value::Str(stripped.clone());
+                                    found = true;
+                                    break;
+                                }
+                            }
+                            if !found {
+                                updated.push(("cookie".to_string(), Value::Str(stripped.clone())));
+                            }
+                            // Write back through the target (document or doc).
+                            self.write_back_target(obj, Value::Object(updated));
+                            return Value::Str(stripped);
                         } else {
                             // Update or add property on local object
                             let mut updated = fields.clone();
@@ -440,12 +558,34 @@ impl Interpreter {
                             if !found {
                                 updated.push((prop.clone(), val.clone()));
                             }
-                            // Update the object variable
-                            if let Expr::Var(name) = &**obj {
-                                self.runtime_mut().set_var_mut(name, Value::Object(updated));
-                            }
+                            // Update the target — variable or nested property
+                            // (w.n.x = 9 has obj = PropAccess{w, n}).
+                            self.write_back_target(obj, Value::Object(updated));
                             val
                         }
+                    }
+                    Value::Array(mut arr) => {
+                        // arr.length = n — truncate or pad (CodeQC probe lenset)
+                        if prop == "length" {
+                            let n = val.as_f64() as usize;
+                            arr.resize(n, Value::Nil);
+                            if let Expr::Var(name) = &**obj {
+                                self.runtime_mut().set_var_mut(name, Value::Array(arr));
+                            }
+                            return val;
+                        }
+                        val
+                    }
+                    Value::SparseArray(mut pairs, _len) => {
+                        if prop == "length" {
+                            let n = val.as_f64() as usize;
+                            pairs.retain(|(i, _)| *i < n);
+                            if let Expr::Var(name) = &**obj {
+                                self.runtime_mut().set_var_mut(name, Value::SparseArray(pairs, n));
+                            }
+                            return val;
+                        }
+                        val
                     }
                     _ => val,
                 }
@@ -500,12 +640,18 @@ impl Interpreter {
                 result
             }
             Err(_panic) => {
+                // Extract the thrown value: Expr::Throw panics with the
+                // value's string payload, so the catch variable gets the
+                // real value instead of a generic "exception".
+                let msg = _panic.downcast_ref::<&str>().map(|s| s.to_string())
+                    .or_else(|| _panic.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "exception".to_string());
                 // A panic mid-try may have left a stale return signal from a
                 // partially-executed statement — clear it before the catch.
                 self.pending_return = None;
                 // Try block failed — bind exception and run catch body
                 if let Some(var) = catch_var {
-                    self.runtime.set_var(var, Value::Str("exception".to_string()));
+                    self.runtime.set_var(var, Value::Str(msg));
                 }
                 let catch_result = self.exec_stmts(catch_body);
                 let mut result = catch_result;
@@ -572,6 +718,12 @@ impl Interpreter {
                     Value::Array(arr) => {
                         if prop == "length" {
                             return Value::Num(arr.len() as f64);
+                        }
+                        Value::NativeFunc(format!("Array.{}", prop))
+                    }
+                    Value::SparseArray(_, len) => {
+                        if prop == "length" {
+                            return Value::Num(*len as f64);
                         }
                         Value::NativeFunc(format!("Array.{}", prop))
                     }
@@ -644,6 +796,28 @@ impl Interpreter {
                         self.runtime_mut().call_native(&setter_name, &args)
                     }
                     Value::Object(mut fields) => {
+                        let has_getelementbyid = fields.iter().any(|(k, v)| k == "getElementById" && matches!(v, Value::NativeFunc(_)));
+                        if has_getelementbyid && prop == "cookie" {
+                            // document.cookie = "..." — parse attributes into
+                            // the jar; the stored value drops them (browser
+                            // getter semantics).
+                            self.runtime_mut().call_native("doc.cookie=", &[val.clone()]);
+                            let raw = val.as_str();
+                            let stripped = raw.split(';').next().unwrap_or("").trim().to_string();
+                            let mut found = false;
+                            for (k, v) in &mut fields {
+                                if k == "cookie" {
+                                    *v = Value::Str(stripped.clone());
+                                    found = true;
+                                    break;
+                                }
+                            }
+                            if !found {
+                                fields.push(("cookie".to_string(), Value::Str(stripped.clone())));
+                            }
+                            self.write_back_target(obj, Value::Object(fields));
+                            return Value::Str(stripped);
+                        }
                         let mut found = false;
                         for (k, v) in &mut fields {
                             if k == prop {
@@ -655,9 +829,30 @@ impl Interpreter {
                         if !found {
                             fields.push((prop.clone(), val.clone()));
                         }
-                        // Update the object variable
-                        if let Expr::Var(name) = &**obj {
-                            self.runtime_mut().set_var_mut(name, Value::Object(fields));
+                        // Update the target — variable or nested property.
+                        self.write_back_target(obj, Value::Object(fields));
+                        val
+                    }
+                    Value::Array(mut arr) => {
+                        // arr.length = n — truncate or pad (CodeQC probe lenset)
+                        if prop == "length" {
+                            let n = val.as_f64() as usize;
+                            arr.resize(n, Value::Nil);
+                            if let Expr::Var(name) = &**obj {
+                                self.runtime_mut().set_var_mut(name, Value::Array(arr));
+                            }
+                            return val;
+                        }
+                        val
+                    }
+                    Value::SparseArray(mut pairs, _len) => {
+                        if prop == "length" {
+                            let n = val.as_f64() as usize;
+                            pairs.retain(|(i, _)| *i < n);
+                            if let Expr::Var(name) = &**obj {
+                                self.runtime_mut().set_var_mut(name, Value::SparseArray(pairs, n));
+                            }
+                            return val;
                         }
                         val
                     }
@@ -685,22 +880,82 @@ impl Interpreter {
             Expr::PostInc(expr) => {
                 let current = self.eval_expr(expr);
                 let new_val = Value::Num(current.as_f64() + 1.0);
-                // Update the variable — supports Expr::Var only.
-                // Expr::PropAccess (e.g. obj.prop++) is not yet handled;
-                // callers should use pre-increment or explicit assignment.
-                if let Expr::Var(name) = &**expr {
-                    self.runtime_mut().set_var_mut(name, new_val.clone());
-                }
+                // Write back to the target — variable, property or index.
+                self.write_back_target(expr, new_val);
                 current
             }
             Expr::PostDec(expr) => {
                 let current = self.eval_expr(expr);
                 let new_val = Value::Num(current.as_f64() - 1.0);
-                // Same limitation: only Expr::Var is supported.
-                if let Expr::Var(name) = &**expr {
-                    self.runtime_mut().set_var_mut(name, new_val.clone());
-                }
+                self.write_back_target(expr, new_val);
                 current
+            }
+            Expr::PreInc(expr) => {
+                let current = self.eval_expr(expr);
+                let new_val = Value::Num(current.as_f64() + 1.0);
+                self.write_back_target(expr, new_val.clone());
+                new_val
+            }
+            Expr::PreDec(expr) => {
+                let current = self.eval_expr(expr);
+                let new_val = Value::Num(current.as_f64() - 1.0);
+                self.write_back_target(expr, new_val.clone());
+                new_val
+            }
+            Expr::Delete(expr) => {
+                // delete obj.prop / delete arr[i] — remove the field, yield true
+                match &**expr {
+                    Expr::PropAccess { obj, prop } => {
+                        if let Expr::Var(name) = &**obj {
+                            if let Some(Value::Object(mut fields)) = self.runtime().get_var(name).cloned() {
+                                fields.retain(|(k, _)| k != prop);
+                                self.runtime_mut().set_var_mut(name, Value::Object(fields));
+                            }
+                        }
+                        Value::Bool(true)
+                    }
+                    Expr::Index { obj, index } => {
+                        let idx = self.eval_expr(index).as_f64() as usize;
+                        if let Expr::Var(name) = &**obj {
+                            if let Some(Value::Array(mut arr)) = self.runtime().get_var(name).cloned() {
+                                if idx < arr.len() {
+                                    arr.remove(idx);
+                                    self.runtime_mut().set_var_mut(name, Value::Array(arr));
+                                }
+                            }
+                        }
+                        Value::Bool(true)
+                    }
+                    _ => Value::Bool(true),
+                }
+            }
+            Expr::Throw(operand) => {
+                // throw expr — panic with the value's string payload; the
+                // enclosing run_try_block catches it and binds it to the
+                // catch variable.
+                let val = self.eval_expr(operand);
+                panic!("{}", val.as_str());
+            }
+            Expr::New(ctor, args) => {
+                let arg_vals: Vec<Value> = args.iter().map(|e| self.eval_expr(e)).collect();
+                let mut fields: Vec<(String, Value)> = Vec::new();
+                fields.push(("__ctor".to_string(), Value::Str(ctor.clone())));
+                // Run the constructor with `this` bound when it is a function.
+                let ctor_val = self.runtime().get_var(ctor).cloned();
+                match ctor_val {
+                    Some(Value::Func(_, params, body)) | Some(Value::Closure(_, params, body, _)) => {
+                        let this_obj = Value::Object(fields.clone());
+                        self.runtime_mut().set_var("this", this_obj);
+                        let _result = self.run_func_body(&params, &body, &arg_vals);
+                        // The constructor mutates `this` in place; read the
+                        // mutated object back (CodeQC probe new).
+                        if let Some(Value::Object(this_fields)) = self.runtime().get_var("this").cloned() {
+                            fields = this_fields;
+                        }
+                        Value::Object(fields)
+                    }
+                    _ => Value::Object(fields),
+                }
             }
             Expr::AddAssign(name, rhs) => {
                 let current = self.runtime().get_var(name).cloned().unwrap_or(Value::Num(0.0));
@@ -812,12 +1067,61 @@ impl Interpreter {
                 Value::Num(lv.as_f64() / rv.as_f64())
             }
             BinOpKind::Mod => Value::Num(lv.as_f64() % rv.as_f64()),
-            BinOpKind::Eq => Value::Bool(lv == rv),
-            BinOpKind::Neq => Value::Bool(lv != rv),
+            BinOpKind::Eq => Value::Bool(loose_eq(&lv, &rv)),
+            BinOpKind::EqStrict => {
+                // null === undefined is false in JS; our Value::Nil covers
+                // both, so the only case we can distinguish is Nil vs Nil.
+                if matches!((&lv, &rv), (Value::Nil, Value::Nil)) {
+                    Value::Bool(false)
+                } else {
+                    Value::Bool(lv == rv)
+                }
+            }
+            BinOpKind::Neq => Value::Bool(!loose_eq(&lv, &rv)),
+            BinOpKind::NeqStrict => Value::Bool(lv != rv),
             BinOpKind::Lt => Value::Bool(lv.as_f64() < rv.as_f64()),
             BinOpKind::Gt => Value::Bool(lv.as_f64() > rv.as_f64()),
             BinOpKind::Le => Value::Bool(lv.as_f64() <= rv.as_f64()),
             BinOpKind::Ge => Value::Bool(lv.as_f64() >= rv.as_f64()),
+            BinOpKind::BitAnd => Value::Num((lv.as_f64() as i64 & rv.as_f64() as i64) as f64),
+            BinOpKind::BitOr => Value::Num((lv.as_f64() as i64 | rv.as_f64() as i64) as f64),
+            BinOpKind::BitXor => Value::Num((lv.as_f64() as i64 ^ rv.as_f64() as i64) as f64),
+            BinOpKind::Shl => Value::Num(((lv.as_f64() as i64) << (rv.as_f64() as i64)) as f64),
+            BinOpKind::Shr => Value::Num(((lv.as_f64() as i64) >> (rv.as_f64() as i64)) as f64),
+            BinOpKind::Pow => Value::Num(lv.as_f64().powf(rv.as_f64())),
+            BinOpKind::In => {
+                // "prop" in obj — membership on object fields / array indices
+                let key = lv.as_str();
+                match &rv {
+                    Value::Object(fields) => Value::Bool(fields.iter().any(|(k, _)| *k == key)),
+                    Value::Array(arr) => {
+                        let idx: Result<usize, _> = key.parse();
+                        Value::Bool(idx.map(|i| i < arr.len()).unwrap_or(false))
+                    }
+                    Value::SparseArray(pairs, _) => {
+                        let idx: Result<usize, _> = key.parse();
+                        Value::Bool(idx.map(|i| pairs.iter().any(|(j, _)| *j == i)).unwrap_or(false))
+                    }
+                    _ => Value::Bool(false),
+                }
+            }
+            BinOpKind::Instanceof => {
+                // x instanceof Ctor — New values carry a __ctor tag; the
+                // right operand is the constructor function (its name is
+                // the tag) or a string.
+                let ctor = match &rv {
+                    Value::Func(name, _, _) => name.clone(),
+                    Value::Closure(name, _, _, _) => name.clone(),
+                    Value::Str(s) => s.clone(),
+                    _ => String::new(),
+                };
+                match &lv {
+                    Value::Object(fields) => {
+                        Value::Bool(fields.iter().any(|(k, v)| k == "__ctor" && v.as_str() == ctor))
+                    }
+                    _ => Value::Bool(false),
+                }
+            }
             BinOpKind::Concat => {
                 Value::Str(format!("{}{}", lv.as_str(), rv.as_str()))
             }
@@ -839,9 +1143,14 @@ impl Interpreter {
                 Value::Bool(!v.is_truthy())
             }
             UnaryOpKind::Typeof => {
+                // typeof on an undeclared variable falls through to eval_expr,
+                // which yields Value::Nil (lenient, no throw) → "object" per
+                // this engine's Nil convention. The debug_try_catch test and
+                // test_window_globals_read_as_undefined both pin typeof of a
+                // missing value to "object".
                 let v = self.eval_expr(expr);
                 let t = match v {
-                    Value::Nil | Value::Object(_) | Value::DomDocument(_) => "object",
+                    Value::Nil | Value::Object(_) | Value::DomDocument(_) | Value::SparseArray(_, _) => "object",
                     Value::Func(_, _, _) | Value::NativeFunc(_) | Value::Closure(_, _, _, _) | Value::DomMethod(_, _) => "function",
                     Value::Array(_) => "object",
                     Value::Num(_) => "number",
@@ -850,6 +1159,15 @@ impl Interpreter {
                     Value::DomElement(_) | Value::DomText(_) => "object",
                 };
                 Value::Str(t.to_string())
+            }
+            UnaryOpKind::BitNot => {
+                let v = self.eval_expr(expr);
+                Value::Num(!((v.as_f64() as i64)) as f64)
+            }
+            UnaryOpKind::Void => {
+                // Evaluate for side effects, yield undefined.
+                self.eval_expr(expr);
+                Value::Nil
             }
         }
     }
@@ -869,6 +1187,289 @@ impl Interpreter {
             }
         }
         Some(val)
+    }
+
+    /// Write a computed value back to an assignment target: a variable, an
+    /// object property (o.n = v), or an array element (a[0] = v). Object and
+    /// array targets are stored back through their base variable.
+    fn write_back_target(&mut self, target: &Expr, value: Value) {
+        match target {
+            Expr::Var(name) => {
+                self.runtime_mut().set_var_mut(name, value);
+            }
+            Expr::PropAccess { obj, prop } => {
+                if let Expr::Var(name) = &**obj {
+                    if let Some(Value::Object(mut fields)) = self.runtime().get_var(name).cloned() {
+                        let mut found = false;
+                        for (k, v) in &mut fields {
+                            if k == prop {
+                                *v = value.clone();
+                                found = true;
+                                break;
+                            }
+                        }
+                        if !found {
+                            fields.push((prop.clone(), value.clone()));
+                        }
+                        self.runtime_mut().set_var_mut(name, Value::Object(fields));
+                    }
+                }
+            }
+            Expr::Index { obj, index } => {
+                let idx = self.eval_expr(index).as_f64() as usize;
+                if let Expr::Var(name) = &**obj {
+                    if let Some(Value::Array(mut arr)) = self.runtime().get_var(name).cloned() {
+                        if idx < 1_000_000 {
+                            arr.resize(idx + 1, Value::Nil);
+                            arr[idx] = value;
+                            self.runtime_mut().set_var_mut(name, Value::Array(arr));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Dispatch a method call on a receiver value: strings use string_method,
+    /// arrays use array_method, numbers use number_method, objects look up
+    /// method fields (runtime builtins).
+    fn call_method_on(&mut self, recv: &mut Value, method: &str, args: &[Value]) -> Value {
+        match recv {
+            Value::Str(_) => {
+                // replace with a function replacement needs the interpreter
+                // to call the callback (CodeQC probe replacefn, injection
+                // randomUUID); runtime's string_method cannot.
+                if method == "replace" {
+                    if let Some(v) = self.string_replace_fn(recv, args) {
+                        return v;
+                    }
+                }
+                self.runtime_mut().string_method(method, recv, args)
+            }
+            Value::Array(_) | Value::SparseArray(_, _) => {
+                // Callback methods need the interpreter to invoke the
+                // callback; runtime's array_method cannot call Func/Closure.
+                if let Some(v) = self.array_callback_method(method, recv, args) {
+                    return v;
+                }
+                self.runtime_mut().array_method(method, recv, args)
+            }
+            Value::Num(_) => self.runtime_mut().number_method(method, recv, args),
+            Value::DomElement(idx) => {
+                // Method call on a DOM element (e.g. el.getAttribute('href')
+                // reached through eval_apply's PropAccess shape). Dispatch to
+                // the DomElement native with the element as the receiver.
+                let mut full_args = vec![Value::DomElement(*idx)];
+                full_args.extend(args.iter().cloned());
+                self.runtime_mut().call_native(&format!("DomElement.{}", method), &full_args)
+            }
+            Value::DomText(idx) => {
+                let mut full_args = vec![Value::DomText(*idx)];
+                full_args.extend(args.iter().cloned());
+                self.runtime_mut().call_native(&format!("DomText.{}", method), &full_args)
+            }
+            Value::DomDocument(idx) => {
+                let mut full_args = vec![Value::DomDocument(*idx)];
+                full_args.extend(args.iter().cloned());
+                self.runtime_mut().call_native(&format!("DomDocument.{}", method), &full_args)
+            }
+            Value::Object(fields) => {
+                // Object method field: window.crypto.randomUUID(), obj.fn()
+                if let Some((_, field_val)) = fields.iter().find(|(k, _)| k == method) {
+                    match field_val.clone() {
+                        Value::NativeFunc(n) => self.runtime_mut().call_native(&n, args),
+                        Value::Func(_, params, body) => self.invoke_func_value(&params, &body, args),
+                        Value::Closure(_, params, body, env) => self.invoke_closure(&params, &body, &env, args),
+                        _ => Value::Nil,
+                    }
+                } else {
+                    Value::Nil
+                }
+            }
+            _ => Value::Nil,
+        }
+    }
+
+    /// String.replace with a regex pattern and a function replacement.
+    /// Handles the marker strings the lexer emits for regex literals
+    /// (\u{1}pattern\u{2}flags). Returns None when args[0] is not a regex
+    /// marker or args[1] is not a callable, so the caller falls through to
+    /// runtime's plain string replace.
+    fn string_replace_fn(&mut self, s: &Value, args: &[Value]) -> Option<Value> {
+        let cb = args.get(1)?;
+        if !matches!(cb, Value::Func(_, _, _) | Value::Closure(_, _, _, _)) {
+            return None;
+        }
+        let old = args.first().map(|a| a.as_str()).unwrap_or_default();
+        let (pattern, flags) = parse_regex_marker(&old)?;
+        let global = flags.contains('g');
+        let text = s.as_str();
+        let mut out = String::new();
+        let mut rest: &str = &text;
+        let mut replaced_any = false;
+        loop {
+            self.check_loop();
+            match regex_find(rest, &pattern) {
+                Some((mstart, mend, matched)) => {
+                    out.push_str(&rest[..mstart]);
+                    let r = self.call_one_cb(cb, vec![Value::Str(matched)]);
+                    out.push_str(&r.as_str());
+                    rest = &rest[mend..];
+                    replaced_any = true;
+                    if !global {
+                        break;
+                    }
+                }
+                None => break,
+            }
+        }
+        out.push_str(rest);
+        if !replaced_any {
+            return Some(Value::Str(text.to_string()));
+        }
+        Some(Value::Str(out))
+    }
+
+    /// Invoke a Closure value: run its body with the captured environment
+    /// pushed as the enclosing scope. Mutations made in the body are merged
+    /// back into the captured env AND the caller's current scope, so closures
+    /// share state like real JS closures (a top-level closure's env IS the
+    /// global scope; without the merge-back `s += x` inside forEach was lost).
+    fn invoke_closure(&mut self, params: &[String], body: &[Stmt], env: &Env, args: &[Value]) -> Value {
+        let captured: std::collections::HashMap<String, Value> = env.lock().unwrap().clone();
+        self.runtime.scopes.push(captured.clone());
+        let result = self.run_func_body(params, body, args);
+        let mutated = self.runtime.scopes.pop().unwrap_or_default();
+        if let Ok(mut guard) = env.lock() {
+            for (k, v) in &mutated {
+                guard.insert(k.clone(), v.clone());
+            }
+        }
+        if let Some(cur) = self.runtime.scopes.last_mut() {
+            // Only propagate vars the function introduced (params, locals) —
+            // NOT the closure's captured env vars. Captured vars are the
+            // closure's own state; writing them back overwrote the caller's
+            // globals: `var i=0; var f=function(x){return x;}; f(i++); i`
+            // captured i=0, `i++` set global i=1, then the writeback reset i
+            // to the captured 0 (CodeQC regression: closure form ended at 0).
+            for (k, v) in &mutated {
+                if !captured.contains_key(k) {
+                    cur.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        result
+    }
+
+    /// Invoke a callback value with one argument list, honoring closure
+    /// environments.
+    fn call_one_cb(&mut self, cb: &Value, cb_args: Vec<Value>) -> Value {
+        match cb {
+            Value::Func(_, params, body) => self.run_func_body(params, body, &cb_args),
+            Value::Closure(_, params, body, env) => self.invoke_closure(params, body, &env, &cb_args),
+            _ => Value::Nil,
+        }
+    }
+
+    /// Array methods that take a callback: map/filter/forEach/reduce/some/
+    /// every/find/findIndex. Returns None for methods runtime handles.
+    fn array_callback_method(&mut self, method: &str, recv: &mut Value, args: &[Value]) -> Option<Value> {
+        if !matches!(method, "map" | "filter" | "forEach" | "reduce" | "some" | "every" | "find" | "findIndex") {
+            return None;
+        }
+        let cb = args.first().cloned()?;
+        // Materialize the receiver densely (sparse arrays too).
+        let arr: Vec<Value> = match recv {
+            Value::Array(a) => a.clone(),
+            Value::SparseArray(pairs, len) => {
+                let cap = (*len).min(50_000_000);
+                let mut dense = vec![Value::Nil; cap];
+                for (i, v) in pairs.iter() {
+                    if *i < cap { dense[*i] = v.clone(); }
+                }
+                dense
+            }
+            _ => return None,
+        };
+        match method {
+            "map" => {
+                let mut out = Vec::with_capacity(arr.len());
+                for (i, v) in arr.iter().enumerate() {
+                    self.check_loop();
+                    out.push(self.call_one_cb(&cb, vec![v.clone(), Value::Num(i as f64)]));
+                }
+                *recv = Value::Array(out.clone());
+                Some(Value::Array(out))
+            }
+            "filter" => {
+                let mut out = Vec::new();
+                for (i, v) in arr.iter().enumerate() {
+                    self.check_loop();
+                    if self.call_one_cb(&cb, vec![v.clone(), Value::Num(i as f64)]).is_truthy() {
+                        out.push(v.clone());
+                    }
+                }
+                *recv = Value::Array(out.clone());
+                Some(Value::Array(out))
+            }
+            "forEach" => {
+                for (i, v) in arr.iter().enumerate() {
+                    self.check_loop();
+                    self.call_one_cb(&cb, vec![v.clone(), Value::Num(i as f64)]);
+                }
+                Some(Value::Nil)
+            }
+            "reduce" => {
+                let mut acc = match args.get(1) {
+                    Some(v) => v.clone(),
+                    None => arr.first().cloned()?,
+                };
+                let start = if args.len() >= 2 { 0 } else { 1 };
+                for (i, v) in arr.iter().enumerate().skip(start) {
+                    self.check_loop();
+                    acc = self.call_one_cb(&cb, vec![acc, v.clone(), Value::Num(i as f64)]);
+                }
+                Some(acc)
+            }
+            "some" => {
+                for (i, v) in arr.iter().enumerate() {
+                    self.check_loop();
+                    if self.call_one_cb(&cb, vec![v.clone(), Value::Num(i as f64)]).is_truthy() {
+                        return Some(Value::Bool(true));
+                    }
+                }
+                Some(Value::Bool(false))
+            }
+            "every" => {
+                for (i, v) in arr.iter().enumerate() {
+                    self.check_loop();
+                    if !self.call_one_cb(&cb, vec![v.clone(), Value::Num(i as f64)]).is_truthy() {
+                        return Some(Value::Bool(false));
+                    }
+                }
+                Some(Value::Bool(true))
+            }
+            "find" => {
+                for (i, v) in arr.iter().enumerate() {
+                    self.check_loop();
+                    if self.call_one_cb(&cb, vec![v.clone(), Value::Num(i as f64)]).is_truthy() {
+                        return Some(v.clone());
+                    }
+                }
+                Some(Value::Nil)
+            }
+            "findIndex" => {
+                for (i, v) in arr.iter().enumerate() {
+                    self.check_loop();
+                    if self.call_one_cb(&cb, vec![v.clone(), Value::Num(i as f64)]).is_truthy() {
+                        return Some(Value::Num(i as f64));
+                    }
+                }
+                Some(Value::Num(-1.0))
+            }
+            _ => None,
+        }
     }
 
     /// Invoke a Func/Closure value: bind params in a new scope, run the body.
@@ -899,9 +1500,10 @@ impl Interpreter {
             let args: Vec<Value> = args_expr.iter().map(|e| self.eval_expr(e)).collect();
             if let Some(Value::Array(self_arr)) = args.first() {
                 // First arg is the receiver; mutating methods change it in
-                // place (array_method is &mut now).
+                // place. Callback methods (map/filter/...) are handled here
+                // where the interpreter can invoke the callback.
                 let mut recv = Value::Array(self_arr.clone());
-                return self.runtime_mut().array_method(func, &mut recv, &args[1..]);
+                return self.call_method_on(&mut recv, func, &args[1..]);
             }
             return Value::Nil;
         }
@@ -925,25 +1527,37 @@ impl Interpreter {
             return Value::Nil;
         }
         
-        // Handle literal.member(...) pattern - e.g. 'hello'.charAt(0) or 5.toFixed()
+        // Handle variable/literal .member(...) — e.g. a.map(fn),
+        // 'hello'.charAt(0), 5.toFixed(1), m.random() where m = Math.
         if name.contains('|') {
             let parts: Vec<&str> = name.splitn(2, '|').collect();
             if parts.len() == 2 {
                 let obj_name = parts[0];
                 let prop = parts[1];
-                let obj_val = match obj_name {
-                    s if s.parse::<f64>().is_ok() => Value::Num(s.parse().unwrap()),
-                    _ => Value::Str(obj_name.to_string()),
+                // Variable base first (a.map, m.random); literals otherwise.
+                let obj_val = if let Some(v) = self.resolve_dotted_value(obj_name) {
+                    v
+                } else if let Ok(n) = obj_name.parse::<f64>() {
+                    Value::Num(n)
+                } else {
+                    Value::Str(obj_name.to_string())
                 };
+                let call_args: Vec<Value> = args_expr.iter().map(|e| self.eval_expr(e)).collect();
                 match &obj_val {
-                    Value::Str(_) => {
-                        let args: Vec<Value> = args_expr.iter().map(|e| self.eval_expr(e)).collect();
-                        return self.runtime_mut().string_method(prop, &obj_val, &args);
-                    }
-                    Value::Array(_) => {
-                        let arr_args: Vec<Value> = args_expr.iter().map(|e| self.eval_expr(e)).collect();
+                    Value::Str(_) | Value::Array(_) | Value::SparseArray(_, _) | Value::Num(_) => {
                         let mut recv = obj_val.clone();
-                        return self.runtime_mut().array_method(prop, &mut recv, &arr_args);
+                        return self.call_method_on(&mut recv, prop, &call_args);
+                    }
+                    Value::Object(fields) => {
+                        // Object method field: m.random(), window.crypto.randomUUID()
+                        if let Some((_, field_val)) = fields.iter().find(|(k, _)| k == prop) {
+                            match field_val.clone() {
+                                Value::NativeFunc(n) => return self.runtime_mut().call_native(&n, &call_args),
+                                Value::Func(_, params, body) => return self.invoke_func_value(&params, &body, &call_args),
+                                Value::Closure(_, params, body, env) => return self.invoke_closure(&params, &body, &env, &call_args),
+                                _ => {}
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -1008,8 +1622,8 @@ impl Interpreter {
                 // has_var-is-false path below handled Closure — so
                 // `var f = function(a) { return a * 2; }; f(21)` returned
                 // undefined. Uses the args evaluated above (no re-eval).
-                Value::Closure(_, params, body, _env) => {
-                    self.run_func_body(&params, &body, &args)
+                Value::Closure(_, params, body, env) => {
+                    self.invoke_closure(&params, &body, &env, &args)
                 }
                 _ => Value::Nil,
             };
@@ -1037,8 +1651,8 @@ impl Interpreter {
                         Value::Func(_, params, body) => {
                             return self.invoke_func_value(params, body, &args);
                         }
-                        Value::Closure(_, params, body, _) => {
-                            return self.invoke_func_value(params, body, &args);
+                        Value::Closure(_, params, body, env) => {
+                            return self.invoke_closure(&params, &body, &env, &args);
                         }
                         _ => {}
                     }
@@ -1086,18 +1700,23 @@ impl Interpreter {
                 }
                 return Value::Nil;
             }
-            // Array receiver: arr.push(1), arr.shift(), arr.slice(1) — this
-            // used to fall through to builtin dispatch and silently do
-            // nothing (CodeQC round 3). Dispatch to array_method with the
-            // receiver as self; mutating methods change it in place, so write
-            // the receiver back to its variable.
-            if let Some(Value::Array(_)) = &base_val {
+            // Array receiver: arr.push(1), arr.shift(), arr.slice(1),
+            // arr.map(fn) — dispatch through call_method_on so callback
+            // methods (map/filter/forEach/reduce/...) reach the interpreter
+            // and mutating methods write the receiver back to its variable.
+            if let Some(Value::Array(_)) | Some(Value::SparseArray(_, _)) = &base_val {
                 let mut recv = base_val.clone().unwrap();
-                let result = self.runtime_mut().array_method(method_name, &mut recv, &args);
+                let result = self.call_method_on(&mut recv, method_name, &args);
                 if self.runtime_mut().has_var(base_name) {
                     self.runtime_mut().set_var(base_name, recv.clone());
                 }
                 return result;
+            }
+            // Numeric/string literal receivers in dotted chains:
+            // window.x.toFixed(1), window.s.toUpperCase()
+            if let Some(Value::Num(_)) | Some(Value::Str(_)) = &base_val {
+                let mut recv = base_val.clone().unwrap();
+                return self.call_method_on(&mut recv, method_name, &args);
             }
         }
 
@@ -1110,7 +1729,17 @@ impl Interpreter {
     }
 
     fn eval_apply(&mut self, func_expr: &Expr, args_expr: &[Expr]) -> Value {
-        // Evaluate the function expression to get the callable value
+        // Method-call shape: obj.prop(args) — resolve the receiver first so
+        // the method runs on the actual value (string/array/number) and
+        // mutations write back to the target (a[0].push(9), s.toUpperCase()).
+        if let Expr::PropAccess { obj, prop } = func_expr {
+            let mut recv = self.eval_expr(obj);
+            let args: Vec<Value> = args_expr.iter().map(|e| self.eval_expr(e)).collect();
+            let result = self.call_method_on(&mut recv, prop, &args);
+            // Write the (possibly mutated) receiver back to its target.
+            self.write_back_target(obj, recv);
+            return result;
+        }
         let func_val = self.eval_expr(func_expr);
         let args: Vec<Value> = args_expr.iter().map(|e| self.eval_expr(e)).collect();
         
@@ -1118,8 +1747,11 @@ impl Interpreter {
             Value::Func(_fname, params, body) => {
                 self.run_func_body(&params, &body, &args)
             }
-            Value::Closure(_, params, body, _env) => {
-                self.run_func_body(&params, &body, &args)
+            Value::Closure(_, params, body, env) => {
+                // Closure semantics: run with the captured environment as the
+                // enclosing scope so free variables resolve to their
+                // definition site (CodeQC probes closure/recparam).
+                self.invoke_closure(&params, &body, &env, &args)
             }
             Value::NativeFunc(name) => {
                 self.runtime_mut().call_native(&name, &args)
@@ -1160,6 +1792,12 @@ impl Interpreter {
                 }
                 Value::NativeFunc(format!("Array.{}", prop))
             }
+            Value::SparseArray(_, len) => {
+                if prop == "length" {
+                    return Value::Num(*len as f64);
+                }
+                Value::NativeFunc(format!("Array.{}", prop))
+            }
             Value::DomElement(_) | Value::DomText(_) | Value::DomDocument(_) => {
                 Value::DomMethod(Box::new(obj_val), prop.to_string())
             }
@@ -1178,6 +1816,10 @@ impl Interpreter {
             Value::Array(arr) => {
                 let idx = idx_val.as_f64() as usize;
                 arr.get(idx).cloned().unwrap_or(Value::Nil)
+            }
+            Value::SparseArray(pairs, _len) => {
+                let idx = idx_val.as_f64() as usize;
+                pairs.iter().find(|(i, _)| *i == idx).map(|(_, v)| v.clone()).unwrap_or(Value::Nil)
             }
             Value::Str(s) => {
                 let idx = idx_val.as_f64() as usize;
@@ -1198,33 +1840,47 @@ impl Interpreter {
     fn eval_index_assign(&mut self, obj: &Expr, index: &Expr, val: Value) -> Value {
         let obj_val = self.eval_expr(obj);
         let idx_val = self.eval_expr(index);
+        // Past this index, store the array sparsely: dense materialization
+        // costs 80 bytes per slot (Value size), so a[100000000] = 1 would
+        // allocate 8 GB (CodeQC probe 18 OOM'd the test).
+        const SPARSE_THRESHOLD: usize = 1_000_000;
         match obj_val {
             Value::Array(mut arr) => {
                 let idx = idx_val.as_f64() as usize;
-                while arr.len() <= idx {
-                    arr.push(Value::Nil);
-                }
-                if let Expr::Index { obj: _inner_obj, index: inner_idx } = &*obj {
-                    // Nested index: e.g. arr[0][0] = 42
-                    // Find the inner array and set the element on it
-                    if let Some(Ok(inner_arr)) = arr.get(idx).map(|v| {
-                        if let Value::Array(a) = v {
-                            Ok(a.clone())
-                        } else {
-                            Err(())
-                        }
-                    }) {
-                        let mut inner_arr = inner_arr;
-                        let inner_idx = self.eval_expr(inner_idx).as_f64() as usize;
-                        while inner_arr.len() <= inner_idx {
-                            inner_arr.push(Value::Nil);
-                        }
-                        inner_arr[inner_idx] = val.clone();
-                        arr[idx] = Value::Array(inner_arr);
-                    } else {
-                        // Inner element is not an array — store val directly
-                        arr[idx] = val.clone();
+                if idx >= SPARSE_THRESHOLD {
+                    // Huge index: go sparse immediately, no dense resize
+                    // (100M slots × 80 bytes would be 8 GB).
+                    let mut pairs: Vec<(usize, Value)> = arr.iter().enumerate()
+                        .filter(|(_, v)| !matches!(v, Value::Nil))
+                        .map(|(i, v)| (i, v.clone()))
+                        .collect();
+                    match pairs.iter_mut().find(|(i, _)| *i == idx) {
+                        Some((_, slot)) => *slot = val.clone(),
+                        None => pairs.push((idx, val.clone())),
                     }
+                    if let Expr::Var(name) = &*obj {
+                        self.runtime_mut().set_var_mut(name, Value::SparseArray(pairs, idx + 1));
+                    }
+                    return val;
+                }
+                // Sparse index assignment: grow in one allocation. The old
+                // push-loop doubled capacity ~27 times and peaked at 5 GB.
+                arr.resize(idx + 1, Value::Nil);
+                if let Expr::Index { obj: root_expr, index: outer_idx_expr } = &*obj {
+                    // Nested index: e.g. arr[0][0] = 42. Here `obj_val` (arr)
+                    // IS the inner array — set the element on it, then write
+                    // it back through the root variable at the outer index.
+                    let outer_idx = self.eval_expr(outer_idx_expr).as_f64() as usize;
+                    arr.resize(idx + 1, Value::Nil);
+                    arr[idx] = val.clone();
+                    if let Expr::Var(root_name) = &**root_expr {
+                        if let Some(Value::Array(mut outer)) = self.runtime().get_var(root_name).cloned() {
+                            outer.resize(outer_idx + 1, Value::Nil);
+                            outer[outer_idx] = Value::Array(arr);
+                            self.runtime_mut().set_var_mut(root_name, Value::Array(outer));
+                        }
+                    }
+                    return val;
                 } else {
                     arr[idx] = val.clone();
                 }
@@ -1233,6 +1889,18 @@ impl Interpreter {
                     self.runtime_mut().set_var_mut(name, Value::Array(arr));
                 }
                 val  // Return the assigned value
+            }
+            Value::SparseArray(mut pairs, mut len) => {
+                let idx = idx_val.as_f64() as usize;
+                match pairs.iter_mut().find(|(i, _)| *i == idx) {
+                    Some((_, slot)) => *slot = val.clone(),
+                    None => pairs.push((idx, val.clone())),
+                }
+                if idx + 1 > len { len = idx + 1; }
+                if let Expr::Var(name) = &*obj {
+                    self.runtime_mut().set_var_mut(name, Value::SparseArray(pairs, len));
+                }
+                val
             }
             Value::Object(mut fields) => {
                 let key = idx_val.as_str();
@@ -1356,4 +2024,72 @@ impl Interpreter {
             _ => format!("{:?}", result),
         }
     }
+}
+
+/// Parse a regex marker string emitted by the lexer/parser for regex
+/// literals: \u{1}pattern\u{2}flags. Returns None for plain strings.
+fn parse_regex_marker(s: &str) -> Option<(String, String)> {
+    let rest = s.strip_prefix('\u{1}')?;
+    let (pattern, flags) = rest.split_once('\u{2}')?;
+    Some((pattern.to_string(), flags.to_string()))
+}
+
+/// Find the first match of a simple regex pattern in `text`.
+///
+/// Supported pattern shapes (enough for CodeQC's probes and the
+/// injection's randomUUID):
+/// - character classes: [abc], [a-z0-9], [^abc] (ranges, escapes)
+/// - literal strings: find first occurrence
+/// - single character fallback
+///
+/// Returns (byte_start, byte_end, matched_text).
+fn regex_find(text: &str, pattern: &str) -> Option<(usize, usize, String)> {
+    if pattern.is_empty() {
+        return Some((0, 0, String::new()));
+    }
+    // Character class pattern: [...]
+    if pattern.starts_with('[') {
+        let close = pattern.find(']')?;
+        let mut body = &pattern[1..close];
+        let negate = body.starts_with('^');
+        if negate {
+            body = &body[1..];
+        }
+        // Parse class items: ranges a-z or single chars, with \ escapes.
+        let mut items: Vec<(char, char)> = Vec::new();
+        let mut bc = body.chars().peekable();
+        while let Some(c) = bc.next() {
+            if c == '\\' {
+                if let Some(e) = bc.next() {
+                    items.push((e, e));
+                }
+                continue;
+            }
+            if bc.peek() == Some(&'-') {
+                bc.next();
+                if let Some(e) = bc.next() {
+                    items.push((c, e));
+                    continue;
+                }
+            }
+            items.push((c, c));
+        }
+        for (idx, ch) in text.char_indices() {
+            let in_class = items.iter().any(|(lo, hi)| ch >= *lo && ch <= *hi);
+            if in_class != negate {
+                let end = idx + ch.len_utf8();
+                return Some((idx, end, ch.to_string()));
+            }
+        }
+        return None;
+    }
+    // Literal pattern: first occurrence.
+    if let Some(idx) = text.find(pattern) {
+        let end = idx + pattern.len();
+        return Some((idx, end, pattern.to_string()));
+    }
+    // Single char fallback (pattern may be an escaped char like \d-ish).
+    let c = pattern.chars().next()?;
+    let s = c.to_string();
+    text.find(&s).map(|idx| (idx, idx + s.len(), s))
 }

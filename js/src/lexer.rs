@@ -19,6 +19,11 @@ pub enum Token {
     Eq, EqEq, EqEqEq,   // =, ==, ===
     Ne, NeEq, NeEqEq,  // !=, !==
     Lt, LtEq, Gt, GtEq, // <, <=, >, >=
+    Shl, Shr,           // <<, >>
+    BitAnd, BitOr,      // &, |
+    Tilde, Caret,       // ~, ^
+    ShlAssign, ShrAssign, BitAndAssign, BitOrAssign, CaretAssign, // <<=, >>=, &=, |=, ^=
+    Pow,                // **
     And, Or,             // &&, ||
     Not,                 // !
     PlusPlus, MinusMinus, // ++, --
@@ -28,6 +33,9 @@ pub enum Token {
 
     // Punctuation
     Comma, Semicolon, Dot, Arrow,
+    /// Regex literal /pattern/flags — CodeQC probe regex + injection
+    /// randomUUID. Pattern and flags are stored separately.
+    Regex(String, String),
     Question, Colon,
     Assign, AddAssign, SubAssign, MulAssign, DivAssign, ModAssign,
 
@@ -77,13 +85,63 @@ impl Lexer {
                 }
                 '*' => {
                     self.next_char();
-                    if self.peek() == Some('=') { self.next_char(); tokens.push(Token::MulAssign); }
+                    if self.peek() == Some('*') { self.next_char(); tokens.push(Token::Pow); }
+                    else if self.peek() == Some('=') { self.next_char(); tokens.push(Token::MulAssign); }
                     else { tokens.push(Token::Star); }
                 }
                 '/' => {
                     self.next_char();
                     if self.peek() == Some('/') { self.skip_line_comment(); }
+                    else if self.peek() == Some('*') {
+                        // Block comment /* ... */ (CodeQC probe: blockcomment)
+                        self.next_char();
+                        loop {
+                            match self.next_char() {
+                                Some('*') if self.peek() == Some('/') => { self.next_char(); break; }
+                                None => break,
+                                _ => {}
+                            }
+                        }
+                    }
                     else if self.peek() == Some('=') { self.next_char(); tokens.push(Token::DivAssign); }
+                    else if self.at_regex_position() && self.peek().map_or(false, |c| c != ' ' && c != '\t' && c != '\n') {
+                        // Regex literal /pattern/flags. Heuristic (the lexer
+                        // has no previous-token context): `/` in operator
+                        // position with a closing `/` on the same line is a
+                        // regex; `a /b` (no closing `/`) falls back to Slash.
+                        let save = self.pos;
+                        let mut pattern = String::new();
+                        let mut closed = false;
+                        while let Some(c) = self.peek() {
+                            if c == '\n' { break; }
+                            if c == '/' {
+                                self.next_char();
+                                closed = true;
+                                break;
+                            }
+                            if c == '\\' {
+                                self.next_char();
+                                if let Some(e) = self.next_char() {
+                                    pattern.push('\\');
+                                    pattern.push(e);
+                                }
+                                continue;
+                            }
+                            self.next_char();
+                            pattern.push(c);
+                        }
+                        if closed {
+                            let mut flags = String::new();
+                            while let Some(c) = self.peek() {
+                                if c.is_ascii_lowercase() { self.next_char(); flags.push(c); }
+                                else { break; }
+                            }
+                            tokens.push(Token::Regex(pattern, flags));
+                        } else {
+                            self.pos = save;
+                            tokens.push(Token::Slash);
+                        }
+                    }
                     else { tokens.push(Token::Slash); }
                 }
                 '%' => {
@@ -114,28 +172,42 @@ impl Lexer {
                 '<' => {
                     self.next_char();
                     if self.peek() == Some('=') { self.next_char(); tokens.push(Token::LtEq); }
+                    else if self.peek() == Some('<') {
+                        self.next_char();
+                        if self.peek() == Some('=') { self.next_char(); tokens.push(Token::ShlAssign); }
+                        else { tokens.push(Token::Shl); }
+                    }
                     else { tokens.push(Token::Lt); }
                 }
                 '>' => {
-                    self.next_char(); // consume '>'
+                    self.next_char();
                     if self.peek() == Some('=') {
                         self.next_char();
                         tokens.push(Token::GtEq);
                     } else if self.peek() == Some('>') {
                         self.next_char();
-                        tokens.push(Token::Gt);
+                        if self.peek() == Some('=') { self.next_char(); tokens.push(Token::ShrAssign); }
+                        else { tokens.push(Token::Shr); }
                     }
                     else { tokens.push(Token::Gt); }
                 }
                 '&' => {
                     self.next_char();
                     if self.peek() == Some('&') { self.next_char(); tokens.push(Token::And); }
-                    else { /* single & */ }
+                    else if self.peek() == Some('=') { self.next_char(); tokens.push(Token::BitAndAssign); }
+                    else { tokens.push(Token::BitAnd); }
                 }
                 '|' => {
                     self.next_char();
                     if self.peek() == Some('|') { self.next_char(); tokens.push(Token::Or); }
-                    else { /* single | */ }
+                    else if self.peek() == Some('=') { self.next_char(); tokens.push(Token::BitOrAssign); }
+                    else { tokens.push(Token::BitOr); }
+                }
+                '~' => { self.next_char(); tokens.push(Token::Tilde); }
+                '^' => {
+                    self.next_char();
+                    if self.peek() == Some('=') { self.next_char(); tokens.push(Token::CaretAssign); }
+                    else { tokens.push(Token::Caret); }
                 }
                 '{' => { self.next_char(); tokens.push(Token::LBrace); }
                 '}' => { self.next_char(); tokens.push(Token::RBrace); }
@@ -190,6 +262,19 @@ impl Lexer {
 
     fn read_number(&mut self, first: char, tokens: &mut Vec<Token>) {
         let mut s = String::new();
+        // Hex literals: 0xFF, 0Xff — normalized to decimal so the parser's
+        // plain f64 parse works (CodeQC probe: hex).
+        if first == '0' && matches!(self.peek(), Some('x') | Some('X')) {
+            self.next_char(); // x/X
+            let mut digits = String::new();
+            while let Some(ch) = self.peek() {
+                if ch.is_ascii_hexdigit() { digits.push(self.next_char().unwrap()); }
+                else { break; }
+            }
+            let value = u64::from_str_radix(&digits, 16).unwrap_or(0);
+            tokens.push(Token::NumLit(value.to_string()));
+            return;
+        }
         s.push(first);
         let mut has_dot = false;
         while let Some(ch) = self.peek() {
@@ -204,12 +289,34 @@ impl Lexer {
                         has_dot = true;
                     } else {
                         // No digit after dot, not a decimal point
+                        self.pos -= 1; // put the '.' back (e.g. 5.toFixed)
                         break;
                     }
                 } else {
                     break;
                 }
             } else { break; }
+        }
+        // Exponent: 1e3, 1E3, 1e-3, 1.5e+10
+        if matches!(self.peek(), Some('e') | Some('E')) {
+            let save = self.pos;
+            self.next_char(); // e/E
+            let mut exp = String::new();
+            exp.push('e');
+            if matches!(self.peek(), Some('+') | Some('-')) {
+                exp.push(self.next_char().unwrap());
+            }
+            let mut exp_digits = String::new();
+            while let Some(ch) = self.peek() {
+                if ch.is_ascii_digit() { exp_digits.push(self.next_char().unwrap()); }
+                else { break; }
+            }
+            if exp_digits.is_empty() {
+                self.pos = save; // not an exponent after all (e.g. variable named e...)
+            } else {
+                exp.push_str(&exp_digits);
+                s.push_str(&exp);
+            }
         }
         tokens.push(Token::NumLit(s));
     }
@@ -253,6 +360,21 @@ impl Lexer {
         while let Some(ch) = self.next_char() {
             if ch == '\n' { break; }
         }
+    }
+
+    /// Regex-position heuristic: the character before the current `/`
+    /// (skipping back over whitespace) is an operator or opening delimiter
+    /// — or start of input. Identifier/number/`)`/`]` before `/` means
+    /// division, not a regex (CodeQC probe regex).
+    fn at_regex_position(&self) -> bool {
+        // self.pos points just past the `/`; the char before it is pos-2.
+        let mut i = self.pos;
+        while i > 0 && (self.source[i - 1] == ' ' || self.source[i - 1] == '\t') {
+            i -= 1;
+        }
+        let prev = if i >= 2 { self.source[i - 2] } else { '\0' };
+        matches!(prev,
+            '(' | ',' | '=' | ':' | '[' | '!' | '&' | '|' | '?' | '{' | '}' | ';' | '\n' | '\r' | '\0')
     }
 
     fn peek(&self) -> Option<char> {

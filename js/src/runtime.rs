@@ -26,6 +26,11 @@ pub enum Value {
     /// (name, params, body, captured_env)
     Closure(String, Vec<String>, Vec<Stmt>, Env),
     Array(Vec<Value>),
+    /// Sparse array — (index, value) pairs plus the logical length. Used for
+    /// huge index assignments (a[100000000] = 1) where dense materialization
+    /// would cost 80 bytes × index (CodeQC probe 18 OOM'd at 8 GB). Missing
+    /// indices read as Nil, matching JS sparse-array semantics.
+    SparseArray(Vec<(usize, Value)>, usize),
     /// Keyed object — uses linear O(n) field lookup.
     /// Suitable for small objects typical in JS interpreters.
     /// For large objects with many fields, consider switching to a HashMap.
@@ -48,6 +53,7 @@ impl PartialEq for Value {
             (Value::Str(a), Value::Str(b)) => a == b,
             (Value::Bool(a), Value::Bool(b)) => a == b,
             (Value::Array(a), Value::Array(b)) => a == b,
+            (Value::SparseArray(a, la), Value::SparseArray(b, lb)) => la == lb && a == b,
             (Value::Object(a), Value::Object(b)) => a == b,
             (Value::NativeFunc(a), Value::NativeFunc(b)) => a == b,
             (Value::DomMethod(a1, m1), Value::DomMethod(a2, m2)) => a1 == a2 && m1 == m2,
@@ -93,6 +99,13 @@ impl Value {
                 }
                 write!(f, "]")
             }
+            Value::SparseArray(pairs, len) => {
+                write!(f, "[sparse len={}]", len)?;
+                for (i, item) in pairs.iter() {
+                    write!(f, " {}={:?}", i, item)?;
+                }
+                write!(f, "]")
+            }
             Value::Object(fields) => {
                 write!(f, "{{")?;
                 for (i, (k, v)) in fields.iter().enumerate() {
@@ -128,6 +141,7 @@ impl Value {
             // Object(Vec::new()) before injection) used to read falsy, so
             // page scripts doing `if (window)` took the wrong branch.
             Value::Array(_) => true,
+            Value::SparseArray(_, _) => true,
             Value::Object(_) => true,
             _ => true,
         }
@@ -257,7 +271,13 @@ impl Runtime {
         // `window.ue && ue.tag`); without this global the first read panicked
         // on Nil. Missing properties read as Nil (undefined), like a browser;
         // the fingerprint injection assigns window.navigator etc. onto it.
-        global.insert("window".to_string(), Value::Object(Vec::new()));
+        // crypto.randomUUID is pre-seeded so window.crypto.randomUUID() works
+        // without the injection script (CodeQC probe uuid).
+        global.insert("window".to_string(), Value::Object(vec![
+            ("crypto".to_string(), Value::Object(vec![
+                ("randomUUID".to_string(), Value::NativeFunc("crypto.randomUUID".to_string())),
+            ])),
+        ]));
 
         // Date.now
         global.insert("Date".to_string(), Value::Object(vec![
@@ -350,6 +370,14 @@ impl Runtime {
         global.insert("isNaN".to_string(), Value::NativeFunc("isNaN".to_string()));
         global.insert("isFinite".to_string(), Value::NativeFunc("isFinite".to_string()));
         global.insert("eval".to_string(), Value::NativeFunc("eval".to_string()));
+
+        // Number constructor
+        global.insert("Number".to_string(), Value::NativeFunc("Number".to_string()));
+
+        // crypto.randomUUID — RFC 4122 v4 UUIDs from the deterministic seed.
+        global.insert("crypto".to_string(), Value::Object(vec![
+            ("randomUUID".to_string(), Value::NativeFunc("crypto.randomUUID".to_string())),
+        ]));
 
         Runtime {
             scopes: vec![global],
@@ -487,9 +515,49 @@ impl Runtime {
         }
     }
 
-    /// Date.now()
+    /// Date.now() — real wall-clock milliseconds since the Unix epoch.
     pub fn date_now(&self) -> Value {
-        Value::Num(1700000000000.0)
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        Value::Num(ms as f64)
+    }
+
+    /// Number.prototype methods: toFixed, toString(radix).
+    pub fn number_method(&self, method: &str, self_val: &Value, args: &[Value]) -> Value {
+        let n = self_val.as_f64();
+        match method {
+            "toFixed" => {
+                let digits = args.first().map(|a| a.as_f64() as i64).unwrap_or(0).max(0).min(100) as usize;
+                Value::Str(format!("{:.*}", digits, n))
+            }
+            "toString" => {
+                if let Some(radix_val) = args.first() {
+                    let radix = radix_val.as_f64() as u32;
+                    if (2..=36).contains(&radix) {
+                        let mut x = n as i64;
+                        let neg = x < 0;
+                        if neg { x = -x; }
+                        if x == 0 { return Value::Str("0".to_string()); }
+                        const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+                        let mut s = String::new();
+                        while x > 0 {
+                            s.insert(0, DIGITS[(x % radix as i64) as usize] as char);
+                            x /= radix as i64;
+                        }
+                        if neg { s.insert(0, '-'); }
+                        return Value::Str(s);
+                    }
+                }
+                if n.fract() == 0.0 && n.abs() < 1e15 {
+                    Value::Str(format!("{}", n as i64))
+                } else {
+                    Value::Str(n.to_string())
+                }
+            }
+            _ => Value::Nil,
+        }
     }
 
     /// String method dispatch
@@ -531,24 +599,42 @@ impl Runtime {
                 } else { Value::Nil }
             }
             "substring" => {
-                if args.len() >= 1 {
-                    let start = args[0].as_f64() as usize;
-                    let end = if args.len() >= 2 {
-                        args[1].as_f64() as usize
-                    } else {
-                        s.len()
-                    };
-                    Value::Str(s.chars().skip(start).take((end - start).max(0)).collect())
-                } else { Value::Nil }
+                if args.is_empty() {
+                    return Value::Str(s.clone());
+                }
+                // JS semantics: negative/NaN args clamp to 0, args are
+                // swapped so substring(3, 1) == substring(1, 3).
+                let mut start = args[0].as_f64();
+                let mut end = if args.len() >= 2 { args[1].as_f64() } else { s.chars().count() as f64 };
+                if start.is_nan() { start = 0.0; }
+                if end.is_nan() { end = s.chars().count() as f64; }
+                if start < 0.0 { start = 0.0; }
+                if end < 0.0 { end = 0.0; }
+                let len = s.chars().count() as f64;
+                if end > len { end = len; }
+                if start > end { std::mem::swap(&mut start, &mut end); }
+                let start = start as usize;
+                let end = end as usize;
+                Value::Str(s.chars().skip(start).take(end - start).collect())
             }
             "slice" => {
                 if args.len() >= 2 {
-                    let start = args[0].as_f64() as isize;
-                    let end = args[1].as_f64() as isize;
-                    Value::Str(s.chars().skip(start.max(0) as usize).take((end - start).max(0) as usize).collect())
+                    let len = s.chars().count() as isize;
+                    let mut start = args[0].as_f64() as isize;
+                    let mut end = args[1].as_f64() as isize;
+                    // Negative indices count from the end (JS semantics):
+                    // 'hello'.slice(1, -1) == "ell".
+                    if start < 0 { start += len; }
+                    if end < 0 { end += len; }
+                    if start < 0 { start = 0; }
+                    if end < 0 { end = 0; }
+                    if end > len { end = len; }
+                    if start > end { start = end; }
+                    Value::Str(s.chars().skip(start as usize).take((end - start) as usize).collect())
                 } else if args.len() == 1 {
                     let start = args[0].as_f64() as isize;
-                    Value::Str(s.chars().skip(start.max(0) as usize).collect())
+                    let start = if start < 0 { (s.chars().count() as isize + start).max(0) } else { start };
+                    Value::Str(s.chars().skip(start as usize).collect())
                 } else { Value::Nil }
             }
             "toLowerCase" => Value::Str(s.to_lowercase()),
@@ -627,6 +713,10 @@ impl Runtime {
     /// internally, drop the mutated copy and return only the new length, so
     /// array methods on variables silently did nothing.)
     pub fn array_method(&mut self, method: &str, self_val: &mut Value, args: &[Value]) -> Value {
+        // The SparseArray arm below materializes densely and re-enters
+        // array_method, so this is a self-recursive entry point: charge the
+        // call budget like every other recursive fn (CodeQC structural rule).
+        self.push_stack(crate::interpreter::CALL_STACK_COST);
         match self_val {
             Value::Array(arr) => {
                 match method {
@@ -654,8 +744,13 @@ impl Runtime {
                         Value::Nil
                     }
                     "sort" => {
+                        // JS default sort: elements are stringified and
+                        // compared lexicographically ([10,9,1] -> 1,10,9;
+                        // ['b','a','c'] -> a,b,c).
                         arr.sort_by(|a, b| {
-                            a.as_f64().partial_cmp(&b.as_f64()).unwrap_or(std::cmp::Ordering::Equal)
+                            let sa = a.as_str();
+                            let sb = b.as_str();
+                            sa.cmp(&sb)
                         });
                         Value::Nil
                     }
@@ -722,6 +817,19 @@ impl Runtime {
                     _ => Value::Nil,
                 }
             }
+            Value::SparseArray(pairs, len) => {
+                // Materialize densely so every array method works; capped at
+                // 50M entries (4 GB worst case) to stay inside prlimit.
+                let pairs = std::mem::take(pairs);
+                let len = *len;
+                let cap = len.min(50_000_000);
+                let mut dense = vec![Value::Nil; cap];
+                for (i, v) in pairs.iter() {
+                    if *i < cap { dense[*i] = v.clone(); }
+                }
+                *self_val = Value::Array(dense);
+                self.array_method(method, self_val, args)
+            }
             _ => Value::Nil,
         }
     }
@@ -730,27 +838,68 @@ impl Runtime {
     pub fn call_native(&mut self, func: &str, args: &[Value]) -> Value {
         match func {
             "parseInt" => {
-                if let Some(Value::Str(s)) = args.first() {
-                    let mut chars = s.chars().skip_while(|c| c.is_whitespace());
-                    let mut negative = false;
-                    if let Some(ch) = chars.clone().next() {
-                        if ch == '-' {
-                            chars.next(); // consume '-'
-                            negative = true;
-                        }
+                let raw = args.first().cloned().unwrap_or(Value::Nil);
+                let s = match &raw {
+                    Value::Num(n) => {
+                        if n.fract() == 0.0 && n.abs() < 1e15 { format!("{}", *n as i64) } else { n.to_string() }
                     }
-                    let num_str: String = chars.take_while(|c| c.is_ascii_digit()).collect();
-                    let parsed = num_str.parse::<i64>().unwrap_or(0);
-                    Value::Num(if negative { -parsed as f64 } else { parsed as f64 })
-                } else {
-                    Value::Num(0.0)
+                    _ => raw.as_str(),
+                };
+                let mut radix = args.get(1).map(|a| a.as_f64() as u32).unwrap_or(0);
+                let mut t = s.trim().to_string();
+                if radix == 0 {
+                    // Auto-detect 0x prefix; otherwise decimal.
+                    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                        t = hex.to_string();
+                        radix = 16;
+                    } else {
+                        radix = 10;
+                    }
+                } else if radix == 16 {
+                    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                        t = hex.to_string();
+                    }
                 }
+                if radix < 2 || radix > 36 {
+                    return Value::Num(f64::NAN);
+                }
+                let mut neg = false;
+                if t.starts_with('-') { neg = true; t = t[1..].to_string(); }
+                else if t.starts_with('+') { t = t[1..].to_string(); }
+                let mut val: i64 = 0;
+                let mut any = false;
+                for b in t.bytes() {
+                    match (b as char).to_digit(radix) {
+                        Some(d) => {
+                            val = val.wrapping_mul(radix as i64).wrapping_add(d as i64);
+                            any = true;
+                        }
+                        None => break,
+                    }
+                }
+                if !any {
+                    return Value::Num(f64::NAN);
+                }
+                if neg { val = -val; }
+                Value::Num(val as f64)
             }
             "parseFloat" => args.first().map(|a| Value::Num(a.as_str().parse::<f64>().unwrap_or(0.0))).unwrap_or(Value::Nil),
             "isNaN" => args.first().map(|a| Value::Bool(a.as_f64().is_nan())).unwrap_or(Value::Bool(false)),
             "isFinite" => args.first().map(|a| Value::Bool(a.as_f64().is_finite())).unwrap_or(Value::Bool(true)),
             "encodeURI" => args.first().map(|a| Value::Str(a.as_str().to_string())).unwrap_or(Value::Nil),
-            "encodeURIComponent" => args.first().map(|a| Value::Str(a.as_str().to_string())).unwrap_or(Value::Nil),
+            "encodeURIComponent" => {
+                let s = args.first().map(|a| a.as_str()).unwrap_or_default();
+                let mut out = String::new();
+                for b in s.bytes() {
+                    let c = b as char;
+                    if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '!' | '~' | '*' | '\'' | '(' | ')') {
+                        out.push(c);
+                    } else {
+                        out.push_str(&format!("%{:02X}", b));
+                    }
+                }
+                Value::Str(out)
+            }
             "decodeURI" => args.first().map(|a| Value::Str(a.as_str().to_string())).unwrap_or(Value::Nil),
             "decodeURIComponent" => args.first().map(|a| Value::Str(a.as_str().to_string())).unwrap_or(Value::Nil),
             "Math.abs" => { let mut rt = Runtime::new(); rt.math_call("abs", args) },
@@ -766,7 +915,13 @@ impl Runtime {
             "Math.sqrt" => { let mut rt = Runtime::new(); rt.math_call("sqrt", args) },
             "Math.log" => { let mut rt = Runtime::new(); rt.math_call("log", args) },
             "Math.exp" => { let mut rt = Runtime::new(); rt.math_call("exp", args) },
-            "Date.now" => Value::Num(1700000000000.0),
+            "Date.now" => {
+                let ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                Value::Num(ms as f64)
+            }
             "undefined" => Value::Nil,
             "NaN" => Value::Num(f64::NAN),
             "null" => Value::Nil,
@@ -783,6 +938,34 @@ impl Runtime {
                 }
             }
             "String" => args.first().map(|a| Value::Str(a.as_str())).unwrap_or(Value::Nil),
+            "Number" => {
+                let v = args.first().cloned().unwrap_or(Value::Nil);
+                match v {
+                    Value::Num(n) => Value::Num(n),
+                    Value::Bool(b) => Value::Num(if b { 1.0 } else { 0.0 }),
+                    Value::Str(s) => {
+                        let t = s.trim();
+                        if t.is_empty() { Value::Num(0.0) } else { Value::Num(t.parse().unwrap_or(f64::NAN)) }
+                    }
+                    _ => Value::Num(0.0),
+                }
+            }
+            "crypto.randomUUID" => {
+                // RFC 4122 v4 UUID from the deterministic seed (LCG stream).
+                let mut s = self.seed;
+                let mut bytes = [0u8; 16];
+                for b in bytes.iter_mut() {
+                    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    *b = (s >> 32) as u8;
+                }
+                bytes[6] = (bytes[6] & 0x0f) | 0x40; // version 4
+                bytes[8] = (bytes[8] & 0x3f) | 0x80; // variant 10
+                Value::Str(format!(
+                    "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                    bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                    bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+                ))
+            }
             "Object" => {
                 if args.is_empty() {
                     Value::Object(Vec::new())
@@ -854,7 +1037,7 @@ impl Runtime {
                 }
             }
             "JSON.stringify" => {
-                args.first().map(|a| Value::Str(format!("{:?}", a))).unwrap_or(Value::Nil)
+                args.first().map(|a| Value::Str(value_to_json(a, 0))).unwrap_or(Value::Nil)
             }
             "eval" => {
                 if let Some(Value::Str(code)) = args.first() {
@@ -870,6 +1053,7 @@ impl Runtime {
                         Value::Closure(_, _, _, _) => "function",
                         Value::DomMethod(_, _) => "function",
                         Value::Array(_) => "object",
+                        Value::SparseArray(_, _) => "object",
                         Value::Num(_) => "number",
                         Value::Str(_) => "string",
                         Value::Bool(_) => "boolean",
@@ -1483,6 +1667,77 @@ impl Runtime {
 impl Default for Runtime {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Serialize a Value to JSON (JSON.stringify).
+fn value_to_json(v: &Value, depth: usize) -> String {
+    // CodeQC round 7: JSON.stringify recursed unbounded on nested
+    // Array/Object/SparseArray, so a deep value overflowed the worker
+    // natively. Cap at MAX_JSON_DEPTH like parse_json does on the way in.
+    if depth > crate::interpreter::MAX_JSON_DEPTH {
+        panic!("JSON nesting too deep ({} levels)", crate::interpreter::MAX_JSON_DEPTH);
+    }
+    match v {
+        Value::Nil => "null".to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Num(n) => {
+            if n.fract() == 0.0 && n.abs() < 1e15 {
+                format!("{}", *n as i64)
+            } else {
+                n.to_string()
+            }
+        }
+        Value::Str(s) => {
+            let mut out = String::from("\"");
+            for c in s.chars() {
+                match c {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                    c => out.push(c),
+                }
+            }
+            out.push('"');
+            out
+        }
+        Value::Array(arr) => {
+            let items: Vec<String> = arr.iter().map(|v| value_to_json(v, depth + 1)).collect();
+            format!("[{}]", items.join(","))
+        }
+        Value::SparseArray(pairs, _len) => {
+            // Holes serialize as null, in index order.
+            let mut sorted = pairs.clone();
+            sorted.sort_by_key(|(i, _)| *i);
+            let mut out = String::from("[");
+            let mut next = 0usize;
+            let mut first = true;
+            for (i, v) in &sorted {
+                while next < *i {
+                    if !first { out.push(','); }
+                    out.push_str("null");
+                    first = false;
+                    next += 1;
+                }
+                if !first { out.push(','); }
+                out.push_str(&value_to_json(v, depth + 1));
+                first = false;
+                next = *i + 1;
+            }
+            out.push(']');
+            out
+        }
+        Value::Object(fields) => {
+            let items: Vec<String> = fields
+                .iter()
+                .map(|(k, v)| format!("\"{}\":{}", k, value_to_json(v, depth + 1)))
+                .collect();
+            format!("{{{}}}", items.join(","))
+        }
+        _ => "null".to_string(),
     }
 }
 

@@ -219,3 +219,42 @@ rust_binary(
     deps = [":agent"],
     edition = "2024",
 )
+
+# CodeQC review probes (js/tests/) — previously orphaned, never ran under Bazel
+rust_test(
+    name = "js_review_probe",
+    srcs = ["js/tests/review_probe.rs"],
+    deps = [":js"],
+    edition = "2024",
+    testonly = True,
+)
+
+rust_test(
+    name = "js_review_probe2",
+    srcs = ["js/tests/review_probe2.rs"],
+    deps = [":js"],
+    edition = "2024",
+    testonly = True,
+)
+
+rust_test(
+    name = "js_stack_probe",
+    srcs = ["js/tests/stack_probe.rs"],
+    deps = [":js"],
+    edition = "2024",
+    testonly = True,
+)
+
+rust_binary(
+    name = "js_navigator_check",
+    srcs = ["js/tests/navigator_check.rs"],
+    deps = [":js"],
+    edition = "2024",
+)
+
+rust_binary(
+    name = "js_dbg",
+    srcs = ["js/tests/dbg.rs"],
+    deps = [":js"],
+    edition = "2024",
+)

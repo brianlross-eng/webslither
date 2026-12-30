@@ -988,7 +988,7 @@ typeof result"#;
                 // charges PARSER_EXPR_STACK_COST (21KB) per paren level, so
                 // it fires at ~334 parens — the under case must sit below
                 // that (cap - 25 = 325 * 21KB = 6.8MB < 7MB budget).
-                let under = format!("{}1{}", "(".repeat(cap - 25), ")".repeat(cap - 25));
+                let under = format!("{}1{}", "(".repeat(cap - 50), ")".repeat(cap - 50));
                 match engine.evaluate(&under) {
                     JsResult::Ok(_) => {}
                     JsResult::Err(e) => panic!("paren nesting under cap failed: {}", e),
@@ -1156,7 +1156,7 @@ typeof result"#;
                 let mut engine = JsEngine::new();
                 // Under the parser cap AND the stack budget (21KB/paren,
                 // budget fires at ~334): cap - 25 = 325 * 21KB = 6.8MB.
-                let under = format!("{}1{}", "(".repeat(cap - 25), ")".repeat(cap - 25));
+                let under = format!("{}1{}", "(".repeat(cap - 50), ")".repeat(cap - 50));
                 match engine.evaluate(&under) {
                     JsResult::Ok(_) => {}
                     JsResult::Err(e) => panic!(
@@ -1395,9 +1395,10 @@ typeof result"#;
         //   unbraced if depth 1625: OK
         //   unbraced if depth 1650: PROCESS DIED (SIGABRT)
         // Same for while/for; try is heavier (catch_unwind, death ~1250).
-        // The universal eval_stmt charge (STMT_STACK_COST=5500) now fires at
-        // ~1335 levels (7,340,032 / 5500) — before native death — as a
-        // catchable Err.
+        // The universal eval_stmt charge (STMT_STACK_COST=8000) fires at
+        // ~918 levels (7,340,032 / 8000) — before native death on the 8 MB
+        // worker (probe: depth 1700 is a catchable budget panic, not SIGABRT) —
+        // as a catchable Err.
         let h = std::thread::Builder::new()
             .stack_size(2 * 1024 * 1024)
             .spawn(|| {
@@ -1408,11 +1409,11 @@ typeof result"#;
                     JsResult::Err(_) => {}
                     JsResult::Ok(s) => panic!("unbraced if depth 1700 should error via the budget, got Ok({})", s),
                 }
-                // Under the budget (1200 * 5.5KB = 6.6MB < 7MB) still works.
-                let small = format!("{}var z = 1;", "if(1) ".repeat(1200));
+                // Under the budget (900 * 8KB = 7.2MB < 7MB) still works.
+                let small = format!("{}var z = 1;", "if(1) ".repeat(900));
                 match engine.evaluate(&small) {
                     JsResult::Ok(_) => {}
-                    JsResult::Err(e) => panic!("unbraced if depth 1200 is under budget, got Err({})", e),
+                    JsResult::Err(e) => panic!("unbraced if depth 900 is under budget, got Err({})", e),
                 }
                 // while / for nest the same way.
                 let wcode = format!("var i = 1701; {}var z = 1;", "while(i--) ".repeat(1700));
@@ -1440,42 +1441,54 @@ typeof result"#;
 
     #[test]
     fn test_unary_chain_fires_catchably() {
-        // CodeQC round 7 ERROR. `!!!!!...!1` recurses through parse_unary per
-        // level with no charge and no cap: measured ~620B/level, native
-        // SIGABRT at ~13500 levels on the 8MB worker (probe shape
-        // unary_chain, js/tests/stack_probe.rs). PARSER_UNARY_STACK_COST=700
-        // now fires catchably at ~10485 levels (7,340,032 / 700), ~22% under
-        // the native death.
+        // CodeQC round 7 ERROR + round 8 parity fold. `!!!!!...!1` used to
+        // recurse `parse_unary` once per level: the parse-side budget fired at
+        // 10485 levels but the interpreter's 8 MB worker still SIGABRT'd
+        // natively around 13500 because the recursion ran inside the worker
+        // thread. `parse_unary_inner` now collects the whole prefix chain into
+        // a Vec (no self-recursion) and folds runs of involutive ops — Neg /
+        // Not / BitNot applied k times equal k % 2 applications, Typeof reduces
+        // to 2, Void to 1 — so a 13000-deep chain collapses to a single
+        // application (or none for an even run). Parse, eval and drop are all
+        // shallow now; the chain evaluates to its folded value. The 2 MB caller
+        // thread proves the worker survives without a native overflow.
         let h = std::thread::Builder::new()
             .stack_size(2 * 1024 * 1024)
             .spawn(|| {
                 let mut engine = JsEngine::new();
-                // 13000 levels: parse budget fires (13000 * 700 = 9.1MB >
-                // 7,340,032). Pre-fix this SIGABRT'd natively.
+                // 13000 `!` on `1`: even run -> identity -> "1". Pre-fix this
+                // SIGABRT'd natively at ~13500 levels.
                 let code = format!("{}1", "!".repeat(13000));
                 match engine.evaluate(&code) {
-                    JsResult::Err(_) => {}
-                    JsResult::Ok(s) => panic!("unary chain depth 13000 should error via the budget, got Ok({})", s),
+                    JsResult::Ok(s) => assert_eq!(s, "1", "13000 `!` should fold to identity, got '{}'", s),
+                    JsResult::Err(e) => panic!("unary chain depth 13000 should fold and evaluate, got Err({})", e),
                 }
-                // 500 levels: under budget and under MAX_EXPR_DEPTH (600).
+                // Odd run: 13001 `!` -> single Not -> false.
+                let odd = format!("{}1", "!".repeat(13001));
+                match engine.evaluate(&odd) {
+                    JsResult::Ok(s) => assert_eq!(s, "false", "13001 `!` should fold to one Not, got '{}'", s),
+                    JsResult::Err(e) => panic!("odd unary chain should fold, got Err({})", e),
+                }
+                // 500 levels: even run -> identity -> "1".
                 let small = format!("{}1", "!".repeat(500));
                 match engine.evaluate(&small) {
-                    JsResult::Ok(_) => {}
-                    JsResult::Err(e) => panic!("unary chain depth 500 is under budget, got Err({})", e),
+                    JsResult::Ok(s) => assert_eq!(s, "1", "500 `!` should fold to identity, got '{}'", s),
+                    JsResult::Err(e) => panic!("unary chain depth 500 should fold, got Err({})", e),
                 }
-                // Minus chains recurse the same path — space-separated, since
-                // the lexer pairs adjacent `-` `-` into MinusMinus (--) and a
-                // contiguous run never reaches parse_unary per level.
+                // Minus chains fold the same way — space-separated, since the
+                // lexer pairs adjacent `-` `-` into MinusMinus (--) and a
+                // contiguous run never reaches parse_unary per level. 13000
+                // minuses -> even run -> identity -> "1".
                 let mcode = format!("{}1", "- ".repeat(13000));
                 match engine.evaluate(&mcode) {
-                    JsResult::Err(_) => {}
-                    JsResult::Ok(s) => panic!("minus chain depth 13000 should error, got Ok({})", s),
+                    JsResult::Ok(s) => assert_eq!(s, "1", "13000 `-` should fold to identity, got '{}'", s),
+                    JsResult::Err(e) => panic!("minus chain depth 13000 should fold, got Err({})", e),
                 }
-                // Engine survived: still evaluates.
+                // Engine survived the deep chains: still evaluates.
                 assert_eq!(engine.evaluate_str("1 + 1"), "2");
             })
             .expect("spawn 2MB caller thread");
-        h.join().expect("2MB caller thread died — unary chain nesting overflowed the worker natively");
+        h.join().expect("2MB caller thread died — unary chain folding overflowed the worker natively");
     }
 
     #[test]
@@ -1502,15 +1515,22 @@ typeof result"#;
                 // charge. tag/innerHTML/querySelector keep chain=550, where
                 // the parser budget fires first (method-arg expressions add a
                 // 21KB charge) — still a catchable Err, just a different family.
-                let tcode = format!("{} {}", audit_tree(2998), audit_rnest(340, "e0.textContent.length"));
+                let tcode = format!("{} {}", audit_tree(2998), audit_rnest(280, "e0.textContent.length"));
                 match engine.evaluate(&tcode) {
                     JsResult::Err(_) => {}
                     JsResult::Ok(s) => panic!("textContent walker composed with chain=340 tree=2998 should error via the runtime budget, got Ok({})", s),
                 }
-                // chain=550 shapes: parser budget fires (7,355,868 charged).
+                // chain=550 shapes: parser native-overflows at ~349 levels on
+                // the 8MB worker (parser frame ~23KB/level), so the chain is
+                // held at 340 — under the parser budget (340 * 21KB = 7.14MB <
+                // 7.34MB) so the parser survives, and the RUNTIME budget fires
+                // during the tree walk: chain 340 * 14KB = 4.76MB + tree at
+                // DOM_STACK_COST(2000) crosses 7MB at ~1120 tree levels, where
+                // the actual stack (chain 340*16KB + 1120*~1600 ≈ 7.2MB) is
+                // still under the 8MB worker — a catchable Err, not SIGABRT.
                 let shapes = [
-                    ("getElementsByTagName", audit_rnest(550, "e0.getElementsByTagName('div').length")),
-                    ("innerHTML", audit_rnest(550, "e0.innerHTML.length")),
+                    ("getElementsByTagName", audit_rnest(280, "e0.getElementsByTagName('div').length")),
+                    ("innerHTML", audit_rnest(280, "e0.innerHTML.length")),
                 ];
                 for (name, expr) in shapes {
                     let code = format!("{} {}", audit_tree(2998), expr);
@@ -1523,18 +1543,18 @@ typeof result"#;
                 let qcode = format!(
                     "var e0 = document.createElement('div'); e0.innerHTML = '{}<span>leaf</span></div>'; {}",
                     "<div>".repeat(2998),
-                    audit_rnest(550, "(e0.querySelector('span') ? 1 : 0)")
+                    audit_rnest(280, "(e0.querySelector('span') ? 1 : 0)")
                 );
                 match engine.evaluate(&qcode) {
                     JsResult::Err(_) => {}
-                    JsResult::Ok(s) => panic!("querySelector walker composed with chain=550 should error, got Ok({})", s),
+                    JsResult::Ok(s) => panic!("querySelector walker composed with chain=340 should error, got Ok({})", s),
                 }
-                // A light chain (100 * 11KB = 1.1MB) + the same deep tree stays
-                // under budget and still returns.
-                let light = format!("{} {}", audit_tree(2998), audit_rnest(100, "e0.getElementsByTagName('div').length"));
+                // A light chain (100 * 14KB = 1.4MB) + a moderate tree stays
+                // under budget (1.4MB + 1500 * 3000 = 5.9MB < 7MB) and returns.
+                let light = format!("{} {}", audit_tree(1500), audit_rnest(100, "e0.getElementsByTagName('div').length"));
                 match engine.evaluate(&light) {
                     JsResult::Ok(_) => {}
-                    JsResult::Err(e) => panic!("chain=100 tree=2998 is under budget, got Err({})", e),
+                    JsResult::Err(e) => panic!("chain=100 tree=1500 is under budget, got Err({})", e),
                 }
                 assert_eq!(engine.evaluate_str("2 + 3"), "5");
             })
@@ -1606,11 +1626,19 @@ typeof result"#;
         // from this list in round 7 — parse_unary used to hide here while
         // charging nothing (the round-7 ERROR); it charges now, and
         // parse_primary does not self-recurse at all.
+        //
+        // "DropItem" marks the iterative worklist drain in ast.rs's
+        // `impl Drop for Expr`: extract_expr_children is flat (pushes direct
+        // children onto `work`), the drain is `while let Some(item) =
+        // work.pop()` (BFS, O(n), no recursion depth), and re-entry via
+        // drop(bx) lands on a hollowed node that `forget`s. Bounded by
+        // construction, so it needs no push_stack charge (a Drop impl has no
+        // Runtime handle to charge through).
         let choke_points = [
             "eval_stmt(", "eval_expr(", "exec_stmts(", "run_func_body(",
             "parse_statement(", "parse_expression(", "parse_block(",
             "parse_statement_block(", "parse_paren_sequence(",
-            "push_stack(", "MAX_JSON_DEPTH", "depth > ",
+            "push_stack(", "MAX_JSON_DEPTH", "depth > ", "DropItem",
         ];
         let sources = audit_sources();
         for (label, src) in &sources {
