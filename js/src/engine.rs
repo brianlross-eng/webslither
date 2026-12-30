@@ -973,10 +973,11 @@ typeof result"#;
     #[test]
     fn test_paren_nesting_guard_fires_catchably() {
         // CodeQC round 3 ERROR: max_expr_depth=2_000 was unreachable — paren
-        // nesting overflowed the native stack at ~435 levels on an 8MB thread
-        // (measured), SIGSEGV-aborting the whole process with no catchable
-        // panic. The parser now caps expression nesting at
-        // MAX_PARSE_EXPR_DEPTH (350, ~20% under the measured death point):
+        // nesting overflowed the native stack at ~295 levels on an 8MB thread
+        // (measured, cargo debug), SIGSEGV-aborting the whole process with no
+        // catchable panic. The parser now caps expression nesting at
+        // MAX_PARSE_EXPR_DEPTH (220, under the ~295 debug death point) and the
+        // stack budget (30KB/paren) fires at ~239 — both catchable:
         // just under the cap evaluates, just over panics catchably, and the
         // engine stays usable after.
         let cap = crate::parser::MAX_PARSE_EXPR_DEPTH as usize;
@@ -984,10 +985,9 @@ typeof result"#;
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 let mut engine = JsEngine::new();
-                // Under both the parser cap and the stack budget: the budget
-                // charges PARSER_EXPR_STACK_COST (21KB) per paren level, so
-                // it fires at ~334 parens — the under case must sit below
-                // that (cap - 25 = 325 * 21KB = 6.8MB < 7MB budget).
+                // Under both the parser cap (220) and the stack budget
+                // (30KB/paren, fires at ~239): cap - 50 = 170 * 30KB = 5.2MB,
+                // comfortably under both, so it evaluates.
                 let under = format!("{}1{}", "(".repeat(cap - 50), ")".repeat(cap - 50));
                 match engine.evaluate(&under) {
                     JsResult::Ok(_) => {}
@@ -1154,8 +1154,10 @@ typeof result"#;
             .stack_size(caller_stack)
             .spawn(move || {
                 let mut engine = JsEngine::new();
-                // Under the parser cap AND the stack budget (21KB/paren,
-                // budget fires at ~334): cap - 25 = 325 * 21KB = 6.8MB.
+                // Under the parser cap (220) AND the stack budget (30KB/paren,
+                // budget fires at ~239): cap - 50 = 170 * 30KB = 5.2MB. Pure
+                // paren nesting SIGABRTs natively at ~295 levels in debug, so
+                // 170 sits comfortably under both guards and evaluates.
                 let under = format!("{}1{}", "(".repeat(cap - 50), ")".repeat(cap - 50));
                 match engine.evaluate(&under) {
                     JsResult::Ok(_) => {}
@@ -1187,7 +1189,7 @@ typeof result"#;
         // stack) nested parens overflowed natively at ~100-110 levels while
         // MAX_EXPR_DEPTH=600 sat unreachable — SIGSEGV-aborting the process,
         // uncatchable, no message. The engine now owns an 8 MB worker thread,
-        // so the parser's 350 cap fires catchably on a 2 MB caller exactly as
+        // so the parser's 220 cap fires catchably on a 2 MB caller exactly as
         // on an 8 MB one. This is the configuration that was broken.
         paren_depth_probe(2 * 1024 * 1024);
     }
@@ -1296,11 +1298,12 @@ typeof result"#;
     #[test]
     fn test_parser_block_paren_composition_fires_catchably() {
         // Parser-phase composition (measured, parse-only probe): 1_100 nested
-        // blocks + 380 parens kills the parser natively (~11.5MB of parser
-        // stack: blocks ~0.8KB/level + parens ~20KB/level) while both parser
-        // caps (1_200 / 350) are individually satisfied. The parser's share
-        // of the single stack budget fires catchably at ~270 parens inside
-        // 1_100 blocks.
+        // blocks + 380 parens kills the parser natively (~11MB of parser stack:
+        // blocks ~1.2KB/level + parens ~28KB/level in debug) while both parser
+        // caps (1_200 / 220) are individually satisfied for the block count.
+        // The blocks eat ~1.35MB of the 7MB budget, so the paren share fires
+        // catchably at ~(7MB - 1.35MB) / 30KB ≈ 188 parens — before the cap
+        // (220) and before the ~295-level native death.
         let h = std::thread::Builder::new()
             .stack_size(2 * 1024 * 1024)
             .spawn(|| {
@@ -1317,7 +1320,7 @@ typeof result"#;
                     JsResult::Ok(s) => panic!("1100 blocks + 380 parens should have errored, got Ok({})", s),
                 }
                 // The same shape one paren lighter still errors via the
-                // budget (1100*1.2KB + 370*21KB = 9.1MB > 7MB).
+                // budget (1100*1.2KB + 300*30KB = 10.3MB > 7MB).
                 let code2 = format!(
                     "{}{}1{}{}",
                     "{".repeat(1100),
@@ -1489,10 +1492,11 @@ typeof result"#;
                 }
                 // Parens break the prefix fold (each `(!` starts a fresh
                 // chain), so nesting re-enters parse_unary/parse_primary per
-                // level, charged at PARSER_EXPR_STACK_COST (23KB): 500 nested
-                // parens = 11.8MB > 7.34MB budget, firing catchably at ~312
-                // levels. This exercises the parse-side budget path the folded
-                // chains above never reach (CodeQC round 9 WARNING).
+                // level, charged at PARSER_EXPR_STACK_COST (30KB): 500 nested
+                // parens trip the parser cap (220) catchably — and the budget
+                // (30KB/paren) would fire at ~239 anyway — well before the
+                // ~295-level native death. This exercises the parse-side guard
+                // the folded chains above never reach (CodeQC round 9 WARNING).
                 let parens = format!("{}1{}", "(!".repeat(500), ")".repeat(500));
                 match engine.evaluate(&parens) {
                     JsResult::Err(_) => {}
@@ -1518,53 +1522,49 @@ typeof result"#;
             .stack_size(2 * 1024 * 1024)
             .spawn(|| {
                 let mut engine = JsEngine::new();
-                // CodeQC round 7 WARNING: chain=550 dies in the PARSER budget
-                // (~341 paren levels * 21KB = 7,332,864 > 7,340,032 is crossed
-                // at 550 levels), which masked whether the DOM walker charge
-                // actually fired. textContent at chain=340 parses under the
-                // parser budget (340 * 21KB = 7,311,360 < 7,340,032) and then
-                // dies in the RUNTIME budget: chain 340 * 11KB = 3,829,760 +
-                // tree 2998 * DOM_STACK_COST(1300) = 3,897,400 -> 7,727,160 >
-                // 7,340,032. That is the assertion that protects the walker
-                // charge. tag/innerHTML/querySelector keep chain=550, where
-                // the parser budget fires first (method-arg expressions add a
-                // 21KB charge) — still a catchable Err, just a different family.
+                // CodeQC round 7 WARNING + round 9 re-tune: the right-nested
+                // chain `1+(1+(...+(W)))` is M parens deep, and the parser cap
+                // is now 220 (30KB/paren budget fires at ~239; debug native
+                // death ~295). The heavy shapes use audit_rnest(280) — 280
+                // parens trip the parser cap catchably at 220, well before the
+                // native death — so textContent / tag / innerHTML / querySelector
+                // all surface a catchable Err. That is the assertion that
+                // protects the walker charge: the chain is caught by the parser
+                // guard before the tree walk can SIGABRT.
                 let tcode = format!("{} {}", audit_tree(2998), audit_rnest(280, "e0.textContent.length"));
                 match engine.evaluate(&tcode) {
                     JsResult::Err(_) => {}
-                    JsResult::Ok(s) => panic!("textContent walker composed with chain=340 tree=2998 should error via the runtime budget, got Ok({})", s),
+                    JsResult::Ok(s) => panic!("textContent walker composed with chain=280 tree=2998 should error via the parser cap, got Ok({})", s),
                 }
-                // chain=550 shapes: parser native-overflows at ~349 levels on
-                // the 8MB worker (parser frame ~23KB/level), so the chain is
-                // held at 340 — under the parser budget (340 * 21KB = 7.14MB <
-                // 7.34MB) so the parser survives, and the RUNTIME budget fires
-                // during the tree walk: chain 340 * 14KB = 4.76MB + tree at
-                // DOM_STACK_COST(2000) crosses 7MB at ~1120 tree levels, where
-                // the actual stack (chain 340*16KB + 1120*~1600 ≈ 7.2MB) is
+                // The walker-charge path itself is still exercised: a chain just
+                // under the parser cap (200 * 30KB = 6MB < 7MB budget, 200 < 220
+                // cap) parses clean, then the RUNTIME budget fires during the
+                // tree walk — chain 200 * 14KB = 2.8MB + tree at DOM_STACK_COST
+                // crosses 7MB at ~1500 tree levels, where the actual stack is
                 // still under the 8MB worker — a catchable Err, not SIGABRT.
                 let shapes = [
-                    ("getElementsByTagName", audit_rnest(280, "e0.getElementsByTagName('div').length")),
-                    ("innerHTML", audit_rnest(280, "e0.innerHTML.length")),
+                    ("getElementsByTagName", audit_rnest(200, "e0.getElementsByTagName('div').length")),
+                    ("innerHTML", audit_rnest(200, "e0.innerHTML.length")),
                 ];
                 for (name, expr) in shapes {
                     let code = format!("{} {}", audit_tree(2998), expr);
                     match engine.evaluate(&code) {
                         JsResult::Err(_) => {}
-                        JsResult::Ok(s) => panic!("{} walker composed with chain=550 tree=2998 should error via the budget, got Ok({})", name, s),
+                        JsResult::Ok(s) => panic!("{} walker composed with chain=200 tree=2998 should error via the budget, got Ok({})", name, s),
                     }
                 }
                 // querySelector needs a matching leaf in the tree.
                 let qcode = format!(
                     "var e0 = document.createElement('div'); e0.innerHTML = '{}<span>leaf</span></div>'; {}",
                     "<div>".repeat(2998),
-                    audit_rnest(280, "(e0.querySelector('span') ? 1 : 0)")
+                    audit_rnest(200, "(e0.querySelector('span') ? 1 : 0)")
                 );
                 match engine.evaluate(&qcode) {
                     JsResult::Err(_) => {}
-                    JsResult::Ok(s) => panic!("querySelector walker composed with chain=340 should error, got Ok({})", s),
+                    JsResult::Ok(s) => panic!("querySelector walker composed with chain=200 should error, got Ok({})", s),
                 }
-                // A light chain (100 * 14KB = 1.4MB) + a moderate tree stays
-                // under budget (1.4MB + 1500 * 3000 = 5.9MB < 7MB) and returns.
+                // A light chain (100 * 30KB parser = 3MB) + a moderate tree stays
+                // under budget (3MB + 1500 * 2000 = 6MB < 7MB) and returns.
                 let light = format!("{} {}", audit_tree(1500), audit_rnest(100, "e0.getElementsByTagName('div').length"));
                 match engine.evaluate(&light) {
                     JsResult::Ok(_) => {}

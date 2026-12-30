@@ -286,5 +286,26 @@ fn probe() {
             }
         })
         .expect("spawn probe thread");
-    h.join().expect("probe thread died — native stack overflow");
-}
+        h.join().expect("probe thread died — native stack overflow");
+    }
+
+    // CodeQC round 9: the `(!`×N form used in test_unary_chain_fires_catchably.
+    // Bisect N in cargo debug to find the native SIGABRT threshold vs the
+    // catchable parser-cap / budget fire.
+    #[test]
+    #[ignore]
+    fn probe_bang_paren() {
+        let n: usize = std::env::var("PROBE_N").unwrap_or_else(|_| "500".to_string()).parse().unwrap();
+        let h = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let code = format!("{}1{}", "(!".repeat(n), ")".repeat(n));
+                let mut engine = JsEngine::new();
+                match engine.evaluate(&code) {
+                    js::engine::JsResult::Ok(s) => println!("bang_paren n={} -> Ok({})", n, s),
+                    js::engine::JsResult::Err(e) => println!("bang_paren n={} -> Err({})", n, e),
+                }
+            })
+            .expect("spawn probe thread");
+        h.join().expect("probe thread died — native stack overflow");
+    }

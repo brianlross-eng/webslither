@@ -90,8 +90,8 @@ pub const EXPR_STACK_COST: usize = 14 * 1024;
 pub const CALL_STACK_COST: usize = 33 * 1024;
 /// Universal per-statement charge (eval_stmt). Measured on the round-7
 /// interpreter: eval_stmt_inner frames grew to ~7.5KB/level (block nesting
-/// overflows natively at ~1100 levels on 8MB). 8000 fires at ~918 levels
-/// (7,340,032 / 8000), ~16% under the ~1100 native death.
+/// overflows natively at ~1100 levels on 8MB). 8000 fires at ~917 levels
+/// (7,340,032 / 8000), under the ~1100 native death.
 pub const STMT_STACK_COST: usize = 8000;
 /// Extra charge on the Stmt::Try arm on top of STMT_STACK_COST: unbraced try
 /// nests via catch_unwind frames (measured 6KB/level, death ~1250 — heavier
@@ -101,7 +101,16 @@ pub const TRY_STACK_COST: usize = 2000;
 /// Kept for the block-cap arithmetic documentation; now equals STMT_STACK_COST
 /// because the universal eval_stmt charge covers Block nesting.
 pub const BLOCK_STACK_COST: usize = STMT_STACK_COST;
-pub const PARSER_EXPR_STACK_COST: usize = 23 * 1024;
+/// Parser charge per parse_expression level (the grammar chain
+/// parse_expression → parse_conditional → parse_or → … → parse_primary).
+/// CodeQC round 9 ERROR: 23KB under-charged the DEBUG frame, which measures
+/// ~28KB/level on the 8MB worker (cargo debug, js/tests/stack_probe.rs: pure
+/// paren nesting SIGABRTs at ~295-300 levels). With 23KB the budget fired at
+/// ~312 — AFTER native death — so `((((1))))` and `(!(!(...)))` aborted the
+/// process instead of firing catchably. 30KB fires the budget at ~239 levels
+/// (7,340,032 / 30720), ~19% under the ~295 debug death, so the catchable
+/// budget panic always wins in both debug and optimized builds.
+pub const PARSER_EXPR_STACK_COST: usize = 30 * 1024;
 pub const PARSER_BLOCK_STACK_COST: usize = 1228;
 /// Parser charge for every parse_statement level (CodeQC round 6 ERROR B-1:
 /// parse_if -> parse_statement_block -> parse_statement recurses per unbraced

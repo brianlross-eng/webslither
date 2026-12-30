@@ -5,14 +5,16 @@ use crate::lexer::Token;
 
 /// Maximum parser expression nesting depth. Measured on an 8MB-stack thread
 /// (debug build, js/tests/stack_probe.rs): paren nesting `((((1))))`
-/// overflows the native stack at ~410 levels — the grammar chain
+/// overflows the native stack at ~295-300 levels — the grammar chain
 /// parse_expression → parse_conditional → parse_or → … → parse_primary costs
-/// ~20 KB of stack per paren level. PARSER_EXPR_STACK_COST (21KB) charges the
-/// single stack budget (STACK_BUDGET = 7MB) per level, so the budget fires at
-/// ~333 parens — before the cap (350) and well before native death (~410).
-/// CodeQC round 3 ERROR: the interpreter's old max_expr_depth=2_000 was
-/// unreachable — native overflow killed the process first (SIGABRT).
-pub const MAX_PARSE_EXPR_DEPTH: u32 = 350;
+/// ~28 KB of stack per paren level in debug. PARSER_EXPR_STACK_COST (30KB)
+/// charges the single stack budget (STACK_BUDGET = 7MB) per level, so the
+/// budget fires at ~239 parens — before native death (~295). The cap (220) is
+/// set just under that so the catchable cap panic is the binding guard for
+/// pure paren nesting in BOTH debug and optimized builds. CodeQC round 9:
+/// the old cap (350) sat above the ~295 debug death, so `((((1))))` at
+/// cap-50=300 SIGABRTed natively before either guard could fire catchably.
+pub const MAX_PARSE_EXPR_DEPTH: u32 = 220;
 
 /// Maximum parser block nesting depth. Measured on an 8MB-stack thread
 /// (debug build): `{{{...}}}` survives 9_000 levels — parser block frames are
