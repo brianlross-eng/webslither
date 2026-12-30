@@ -1671,12 +1671,22 @@ impl Default for Runtime {
 }
 
 /// Serialize a Value to JSON (JSON.stringify).
+/// `depth` is internal-only: the sole entry point (call_native's
+/// "JSON.stringify" arm) passes 0; recursion increments it.
 fn value_to_json(v: &Value, depth: usize) -> String {
     // CodeQC round 7: JSON.stringify recursed unbounded on nested
     // Array/Object/SparseArray, so a deep value overflowed the worker
     // natively. Cap at MAX_JSON_DEPTH like parse_json does on the way in.
+    // CodeQC round 9: panic with a real RangeError payload. The engine's
+    // throw model is panic-with-string (Expr::Throw, caught by
+    // run_try_block), so a script catches "RangeError: ..." exactly like a
+    // native throw, and an uncaught cap surfaces as an engine error that
+    // carries the RangeError name instead of a generic panic string.
     if depth > crate::interpreter::MAX_JSON_DEPTH {
-        panic!("JSON nesting too deep ({} levels)", crate::interpreter::MAX_JSON_DEPTH);
+        panic!(
+            "RangeError: Maximum call stack size exceeded (JSON.stringify nesting exceeds {} levels)",
+            crate::interpreter::MAX_JSON_DEPTH
+        );
     }
     match v {
         Value::Nil => "null".to_string(),

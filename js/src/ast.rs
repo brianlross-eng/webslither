@@ -151,6 +151,14 @@ fn expr_is_hollow(e: &Expr) -> bool {
     }
 }
 
+// CodeQC round 9: deliberately exempt from the engine's recursion-sweep
+// rule via the "DropItem" choke point (see
+// test_recursive_entry_points_charge_the_budget in engine.rs, which
+// cross-references this impl). The drain below is an explicit
+// iterative BFS worklist — extract_expr_children is flat (direct children
+// only), the loop is `while let Some(item) = work.pop()`, and re-entry hits
+// the hollow path and forgets. Stack depth is O(1); total work is bounded
+// by the heap node count, not stack depth, so no per-level charge is needed.
 impl Drop for Expr {
     fn drop(&mut self) {
         // Take this node out; `self` becomes NilLit so the borrow is done.

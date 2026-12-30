@@ -90,8 +90,8 @@ pub const EXPR_STACK_COST: usize = 14 * 1024;
 pub const CALL_STACK_COST: usize = 33 * 1024;
 /// Universal per-statement charge (eval_stmt). Measured on the round-7
 /// interpreter: eval_stmt_inner frames grew to ~7.5KB/level (block nesting
-/// overflows natively at ~1100 levels on 8MB). 7500 fires at ~933 levels
-/// (7,340,032 / 7500), under the ~1100 native death.
+/// overflows natively at ~1100 levels on 8MB). 8000 fires at ~918 levels
+/// (7,340,032 / 8000), ~16% under the ~1100 native death.
 pub const STMT_STACK_COST: usize = 8000;
 /// Extra charge on the Stmt::Try arm on top of STMT_STACK_COST: unbraced try
 /// nests via catch_unwind frames (measured 6KB/level, death ~1250 — heavier

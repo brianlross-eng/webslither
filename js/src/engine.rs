@@ -1409,11 +1409,14 @@ typeof result"#;
                     JsResult::Err(_) => {}
                     JsResult::Ok(s) => panic!("unbraced if depth 1700 should error via the budget, got Ok({})", s),
                 }
-                // Under the budget (900 * 8KB = 7.2MB < 7MB) still works.
-                let small = format!("{}var z = 1;", "if(1) ".repeat(900));
+                // Under the budget still works: 850 * 8000 = 6.8MB < 7.34MB
+                // budget (~7% headroom — CodeQC round 9: 900 sat at 98% of
+                // the 918-level firing point, a 2% margin that flakes on any
+                // frame-size shift).
+                let small = format!("{}var z = 1;", "if(1) ".repeat(850));
                 match engine.evaluate(&small) {
                     JsResult::Ok(_) => {}
-                    JsResult::Err(e) => panic!("unbraced if depth 900 is under budget, got Err({})", e),
+                    JsResult::Err(e) => panic!("unbraced if depth 850 is under budget, got Err({})", e),
                 }
                 // while / for nest the same way.
                 let wcode = format!("var i = 1701; {}var z = 1;", "while(i--) ".repeat(1700));
@@ -1483,6 +1486,17 @@ typeof result"#;
                 match engine.evaluate(&mcode) {
                     JsResult::Ok(s) => assert_eq!(s, "1", "13000 `-` should fold to identity, got '{}'", s),
                     JsResult::Err(e) => panic!("minus chain depth 13000 should fold, got Err({})", e),
+                }
+                // Parens break the prefix fold (each `(!` starts a fresh
+                // chain), so nesting re-enters parse_unary/parse_primary per
+                // level, charged at PARSER_EXPR_STACK_COST (23KB): 500 nested
+                // parens = 11.8MB > 7.34MB budget, firing catchably at ~312
+                // levels. This exercises the parse-side budget path the folded
+                // chains above never reach (CodeQC round 9 WARNING).
+                let parens = format!("{}1{}", "(!".repeat(500), ")".repeat(500));
+                match engine.evaluate(&parens) {
+                    JsResult::Err(_) => {}
+                    JsResult::Ok(s) => panic!("500 nested parens should fire the parse budget, got Ok({})", s),
                 }
                 // Engine survived the deep chains: still evaluates.
                 assert_eq!(engine.evaluate_str("1 + 1"), "2");
