@@ -161,6 +161,7 @@ impl Value {
         match self {
             Value::Num(n) => *n,
             Value::Str(s) => s.parse().unwrap_or(0.0),
+            Value::Bool(b) => if *b { 1.0 } else { 0.0 },
             _ => 0.0,
         }
     }
