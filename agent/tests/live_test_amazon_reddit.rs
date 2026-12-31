@@ -15,8 +15,8 @@ fn main() {
 
     let mut browser = Browser::new();
 
-    for (name, url) in &[("Amazon", "https://www.amazon.com"), ("Reddit", "https://www.reddit.com")] {
-        println!("--- Fetching {} ---", name);
+    for (name, url) in &[("Amazon", "https://www.amazon.com"), ("Reddit", "https://www.reddit.com"), ("httpbin", "https://httpbin.org/get"), ("GitHub", "https://github.com")] {
+        println!("--- Fetching {} ({}) ---", name, url);
         match browser.fetch(url.to_string()) {
             Ok(page) => {
                 println!("  Status:        {} {}", page.status, page.status_text);
@@ -43,6 +43,40 @@ fn main() {
                         };
                         println!("  Header {}:  {}", val.0, short);
                     }
+                }
+
+                // Diagnostic comparison against curl
+                println!("\n  === Diagnostic comparison against curl ===");
+                match std::process::Command::new("curl")
+                    .args(&["-sL", "-o", "/dev/null", "-w",
+                             "%{http_code}|%{size_download}|%{num_redirects}|-",
+                             url])
+                    .output()
+                {
+                    Ok(out) if out.status.success() => {
+                        let curl_info = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                        let parts: Vec<&str> = curl_info.split('|').collect();
+                        if parts.len() >= 3 {
+                            let curl_status = parts[0];
+                            let curl_size = parts[1];
+                            let curl_redirects = parts[2];
+                            println!("  curl status:   {}", curl_status);
+                            println!("  curl size:     {} bytes", curl_size);
+                            println!("  curl redirects:{}", curl_redirects);
+                            let ws_status = page.status.to_string();
+                            let status_match = curl_status == ws_status;
+                            println!("  Status match:  {} (curl {} vs WS {})",
+                                if status_match { "YES" } else { "NO" }, curl_status, ws_status);
+                            if !status_match {
+                                println!("  [!] Status codes differ — check TLS fingerprint / headers");
+                            }
+                        }
+                    }
+                    Ok(out) => {
+                        let err = String::from_utf8_lossy(&out.stderr);
+                        println!("  curl error: {}", err.lines().next().unwrap_or("unknown"));
+                    }
+                    Err(e) => println!("  curl unavailable: {}", e),
                 }
             }
             Err(e) => {
