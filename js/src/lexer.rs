@@ -366,6 +366,12 @@ impl Lexer {
     /// (skipping back over whitespace) is an operator or opening delimiter
     /// — or start of input. Identifier/number/`)`/`]` before `/` means
     /// division, not a regex (CodeQC probe regex).
+    ///
+    /// Imperfect: `return /pattern/` is division (preceding char is `)`)
+    /// but `a/b` where `a` is a function call arg could be either. The
+    /// fallback (no closing `/` on the same line) correctly resolves the
+    /// common ambiguous cases; the `closed` flag in the read path catches
+    /// the rest.
     fn at_regex_position(&self) -> bool {
         // self.pos points just past the `/`; the char before it is pos-2.
         let mut i = self.pos;

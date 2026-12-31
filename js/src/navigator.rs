@@ -153,6 +153,9 @@ pub fn full_injection_script(profile: &str) -> String {
             script.push_str(&webdriver_bypass_js());
         }
         _ => {
+            // Unknown profile: fall back to Chrome defaults (the most
+            // common fingerprint target). If Brian adds a new profile,
+            // it should appear in this match arm, not the fallback.
             script.push_str(&navigator_js());
             script.push_str(&window_properties_js());
         }

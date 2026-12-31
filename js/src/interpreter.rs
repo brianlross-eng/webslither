@@ -664,7 +664,10 @@ impl Interpreter {
                 }
                 let catch_result = self.exec_stmts(catch_body);
                 let mut result = catch_result;
-                // Run finally if present (even after catch)
+                // Run finally if present (even after catch). `is_empty()`
+                // checks the Vec length — the parser never emits a block
+                // with zero statements, so this is equivalent to
+                // "did the source include a finally clause?"
                 if !finally_body.is_empty() {
                     let final_result = self.exec_stmts(finally_body);
                     result = final_result;  // Finally overrides catch result too

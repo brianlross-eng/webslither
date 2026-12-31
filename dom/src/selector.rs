@@ -73,7 +73,9 @@ pub fn parse_selector(selector: &str) -> Option<Selector> {
         }
     }
 
-    // Extract class names
+    // Extract class names. Each '.' delimits a class; a trailing '.' (no
+    // class name after it) yields end=0 and is silently skipped (empty
+    // classes are invalid CSS).
     let mut class_rest = remaining;
     while let Some(pos) = class_rest.find('.') {
         let after_dot = &class_rest[pos + 1..];

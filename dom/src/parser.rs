@@ -102,11 +102,15 @@ impl TreeBuilder {
                     let is_void = VOID_ELEMENTS.contains(&name.to_lowercase().as_str());
                     let top_depth = stack.last().unwrap().depth;
 
+                    // Void elements (no frame, children flat to parent) and
+                    // elements at MAX_DOM_DEPTH (frame omitted, children flat
+                    // to parent) share the else branch; non-void under-cap
+                    // gets a new frame so its descendants nest normally.
                     if !is_void && top_depth < MAX_DOM_DEPTH {
                         stack.push(Frame { node: element, name, depth: top_depth + 1 });
                     } else if let Some(parent) = stack.last_mut() {
-                        // Void elements and elements at the depth cap get no
-                        // frame: nested tokens are flattened into this level.
+                        // Elements at the depth cap get no frame: nested
+                        // tokens are flattened into this level.
                         // Every OpenTag still advances pos, so this terminates.
                         parent.node.push_child(element);
                     }
