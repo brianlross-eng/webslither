@@ -267,3 +267,11 @@ rust_binary(
     deps = [":js"],
     edition = "2024",
 )
+
+# Standalone live test binary (Amazon + Reddit)
+rust_binary(
+    name = "live_test_bin",
+    srcs = ["agent/tests/live_test_amazon_reddit.rs"],
+    deps = [":agent"],
+    edition = "2024",
+)
