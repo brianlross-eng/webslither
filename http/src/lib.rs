@@ -6,6 +6,7 @@ pub mod types;
 pub mod cookies;
 pub mod client;
 pub mod tls13;
+pub mod h2;
 pub mod testserver;
 
 // Re-export fingerprint profiles for cross-crate access

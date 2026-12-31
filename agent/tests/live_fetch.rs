@@ -147,6 +147,7 @@ fn test_fetch_reddit_real() {
         page.title.as_ref().map(|t| t.chars().take(80).collect::<String>()),
         page.links.len()
     );
+    println!("REDDIT real headers: {:?}", page.headers);
     // Reddit's bot wall can serve 403/202 to headless clients, so tolerate
     // the same 200/202 window as the Amazon test; a strict == 200 made the
     // test flaky by construction. Only assert the title when we actually

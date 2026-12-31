@@ -96,11 +96,15 @@ fn hkdf_expand_label(
     sha384: bool,
 ) -> Vec<u8> {
     let label_full = format!("tls13 {}", label);
-    let mut info = Vec::with_capacity(2 + 2 + label_full.len() + 2 + context.len());
+    // OpenSSL's prov_tls13_hkdf_expand (providers/implementations/kdfs/hkdf.c)
+    // builds HkdfLabel as: uint16(length) || uint8(len(label)) || label || uint8(len(context)) || context.
+    // NOTE: the context length is ONE octet (u8), not the RFC 8446 two-octet
+    // (u16) encoding. OpenSSL interops this way, so we match it exactly.
+    let mut info = Vec::with_capacity(2 + 1 + label_full.len() + 1 + context.len());
     info.extend_from_slice(&(length as u16).to_be_bytes());
-    info.extend_from_slice(&((label_full.len() as u16).to_be_bytes()));
+    info.push(label_full.len() as u8);
     info.extend_from_slice(label_full.as_bytes());
-    info.extend_from_slice(&((context.len() as u16).to_be_bytes()));
+    info.push(context.len() as u8);
     info.extend_from_slice(context);
     hkdf_expand(prk, &info, length, sha384)
 }
@@ -355,6 +359,8 @@ pub struct Tls13Connection {
     // record sequence numbers (per direction, monotonic, no reset on key change)
     client_write_seq: u64,
     server_read_seq: u64,
+    /// Negotiated ALPN protocol ("h2" / "http/1.1"); empty if the server sent none.
+    pub alpn: String,
 }
 
 impl Tls13Connection {
@@ -363,6 +369,12 @@ impl Tls13Connection {
     pub fn connect(host: &str, port: u16, profile: &FingerprintProfile) -> Result<Tls13Connection, String> {
         let stream = TcpStream::connect((host, port)).map_err(|e| format!("TCP connect {}:{}", host, port) + &": " + &e.to_string())?;
         stream.set_nodelay(true).ok();
+        // Read timeout so read_to_close terminates after the response completes.
+        // HTTP/2 servers keep the connection alive (no close), so without this
+        // read_app blocks forever on read_exact. TLS 1.3 is 1-RTT so the
+        // handshake records arrive well within this; the post-response read
+        // simply times out and read_to_close returns.
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(15))).ok();
 
         // Generate the ephemeral X25519 keypair ONCE; the ClientHello we send
         // carries this pubkey, and the same private key drives ECDH.
@@ -457,27 +469,38 @@ impl Tls13Connection {
         let shared = secret.diffie_hellman(&PublicKey::from(spub_arr));
         let shared_bytes = shared.as_bytes();
 
-        // Key schedule (RFC 8446 §7.1, (EC)DHE no PSK):
-        //   early_secret = HKDF-Extract("", "")
-        //   derived      = HKDF-Extract(early_secret, Derive-Secret(early_secret, "derived", ""))
-        //   hs_master    = HKDF-Extract(derived, shared_secret)
-        //   client_hs    = Derive-Secret(hs_master, "c hs traffic", CH||SH)
-        //   server_hs    = Derive-Secret(hs_master, "s hs traffic", CH||SH)
-        let early_secret = hkdf_extract(&[], &[], sha384);
-        // RFC 8446 §7.1: derived = HKDF-Expand-Label(EarlySecret, "derived", [], Hash.length)
+        // Key schedule — OpenSSL's exact formula (providers/implementations/kdfs/hkdf.c
+        // prov_tls13_hkdf_generate_secret / prov_tls13_hkdf_expand), verified to
+        // reproduce OpenSSL s_server's logged secrets byte-for-byte:
+        //   early_secret    = HKDF-Extract(salt=0*HashLen, ikm=0*HashLen)
+        //                     (OpenSSL uses a 32-zero IKM when no PSK, NOT an empty one)
+        //   preextract_hs   = HKDF-Expand-Label(early_secret, "derived", SHA256(""), HashLen)
+        //   handshake_secret= HKDF-Extract(preextract_hs, shared_secret)
+        //   client/server_hs= Derive-Secret(handshake_secret, "c/s hs traffic", CH||SH)
+        //   preextract_ms   = HKDF-Expand-Label(handshake_secret, "derived", SHA256(""), HashLen)
+        //   master_secret   = HKDF-Extract(preextract_ms, 0*HashLen)
         let hash_len = if sha384 { 48 } else { 32 };
-        let derived = hkdf_expand_label(&early_secret, "derived", &[], hash_len, sha384);
+        let zero_ikm = vec![0u8; hash_len];
+        let empty_hash = if sha384 { digest(&SHA384, &[]).as_ref().to_vec() } else { digest(&SHA256, &[]).as_ref().to_vec() };
+        let early_secret = hkdf_extract(&[], &zero_ikm, sha384);
+        let preextract_hs = hkdf_expand_label(&early_secret, "derived", &empty_hash, hash_len, sha384);
         let ch_sh = {
             let mut v = Vec::new();
             v.extend_from_slice(&client_hello);
             v.extend_from_slice(&payload); // full ServerHello message (type+len+body)
             v
         };
-        let hs_master = hkdf_extract(&derived, shared_bytes, sha384);
-        eprintln!("DBG shared={:02x?} early={:02x?} derived={:02x?} hs_master={:02x?}", &shared_bytes, &early_secret, &derived, &hs_master);
+        let hs_master = hkdf_extract(&preextract_hs, shared_bytes, sha384);
+        eprintln!("DBG shared={:02x?} early={:02x?} preextract_hs={:02x?} hs_master={:02x?}", &shared_bytes, &early_secret, &preextract_hs, &hs_master);
         let client_hs_secret = derive_secret(&hs_master, "c hs traffic", &ch_sh, sha384);
         let server_hs_secret = derive_secret(&hs_master, "s hs traffic", &ch_sh, sha384);
         eprintln!("DBG server_hs_secret={:02x?} ch_sh_len={}", &server_hs_secret, ch_sh.len());
+        std::fs::write("/tmp/ws_chsh.bin", &ch_sh).ok();
+        std::fs::write("/tmp/ws_ch.bin", &client_hello).ok();
+        std::fs::write("/tmp/ws_sh.bin", &payload).ok();
+        std::fs::write("/tmp/ws_shared.bin", &shared_bytes).ok();
+        std::fs::write("/tmp/ws_derived.bin", &preextract_hs).ok();
+        std::fs::write("/tmp/ws_hsmaster.bin", &hs_master).ok();
 
         let kl = aead.key_len();
         let client_hs_key = hkdf_expand_label(&client_hs_secret, "key", &[], kl, sha384);
@@ -512,9 +535,17 @@ impl Tls13Connection {
                 return Err(format!("server alert: {:?}", &rec));
             }
             if ctype != CT_APP {
-                // CCS or another plaintext record: rustls drops it without
-                // incrementing read_seq. The server_hs write counter only
-                // advances for encrypted records.
+                // ChangeCipherSpec compat record (content type 0x14, body [01]).
+                // In TLS 1.3 this is a plaintext filler sent right before the
+                // encrypted flight — it is NOT a handshake message, so it must
+                // not be appended to hs_buf (doing so misaligns the
+                // type/length scan in parse_has_finished). Drop it; the
+                // server_hs write counter does not advance for it.
+                if ctype == 0x14 {
+                    continue;
+                }
+                // A genuine plaintext handshake record (ctype 0x16) after the
+                // ServerHello: append it.
                 hs_buf.extend_from_slice(&rec);
                 if parse_has_finished(&hs_buf) { finished_seen = true; }
                 continue;
@@ -534,7 +565,7 @@ impl Tls13Connection {
                 std::fs::write("/tmp/chsh.bin", &ch_sh).ok();
                 std::fs::write("/tmp/shared.bin", &shared_bytes).ok();
                 std::fs::write("/tmp/early.bin", &early_secret).ok();
-                std::fs::write("/tmp/derived.bin", &derived).ok();
+                std::fs::write("/tmp/derived.bin", &preextract_hs).ok();
                 std::fs::write("/tmp/hs_master.bin", &hs_master).ok();
                 std::fs::write("/tmp/shs.bin", &server_hs_secret).ok();
             }
@@ -542,12 +573,50 @@ impl Tls13Connection {
             let mut buf = rec.clone();
             let pt = open.open_in_place(Nonce::try_assume_unique_for_key(&nonce).map_err(|e| format!("nonce: {}", e))?, Aad::from(&aad), &mut buf)
                 .map_err(|e| format!("decrypt handshake: {}", e))?;
-            hs_buf.extend_from_slice(pt);
+            let content = strip_inner_plaintext(pt);
+            hs_buf.extend_from_slice(&content);
             server_read_seq += 1;
-            if parse_has_finished(&hs_buf) { finished_seen = true; }
+            let has_fin = parse_has_finished(&hs_buf);
+            eprintln!("DBG dec seq={} pt_len={} content_len={} pt[:8]={:02x?} hs_buf_len={} parse_has_finished={}", server_read_seq - 1, pt.len(), content.len(), &pt[..pt.len().min(8)], hs_buf.len(), has_fin);
+            if has_fin { finished_seen = true; }
         }
 
         // Parse handshake messages from hs_buf: EncryptedExtensions, Certificate, CertificateVerify, Finished
+        std::fs::write("/tmp/ws_hsbuf.bin", &hs_buf).ok();
+        // Extract the negotiated ALPN from EncryptedExtensions (the first hs msg).
+        let mut negotiated_alpn = String::new();
+        {
+            // hs_buf[0] should be 0x08 (EncryptedExtensions). Walk its extensions.
+            if hs_buf.len() > 4 && hs_buf[0] == 0x08 {
+                let elen = ((hs_buf[1] as usize) << 16) | ((hs_buf[2] as usize) << 8) | (hs_buf[3] as usize);
+                let ee = &hs_buf[4..4 + elen.min(hs_buf.len() - 4)];
+                // ee = uint16 extensions_length, then the extensions. Skip the
+                // length prefix and walk the extension list.
+                let mut p = 2usize;
+                while p + 4 <= ee.len() {
+                    let et = ((ee[p] as usize) << 8) | ee[p + 1] as usize;
+                    let edlen = ((ee[p + 2] as usize) << 8) | ee[p + 3] as usize;
+                    if p + 4 + edlen > ee.len() { break; }
+                    let ed = &ee[p + 4..p + 4 + edlen];
+                    if et == 0x0010 {
+                        // ALPN data: uint16 list_len, then entries: uint8 len + proto
+                        if edlen >= 2 {
+                            let mut q = 2usize; // skip list_len
+                            while q < ed.len() {
+                                let pl = ed[q] as usize;
+                                if q + 1 + pl <= ed.len() {
+                                    negotiated_alpn = String::from_utf8_lossy(&ed[q + 1..q + 1 + pl]).to_string();
+                                    break;
+                                }
+                                q += 1 + pl;
+                            }
+                        }
+                    }
+                    p += 4 + edlen;
+                }
+            }
+        }
+        eprintln!("DBG negotiated_alpn={:?} hs_buf_len={}", negotiated_alpn, hs_buf.len());
         let mut pos = 0usize;
         let mut _server_cert_der = Vec::new();
         while pos + 4 <= hs_buf.len() {
@@ -580,20 +649,34 @@ impl Tls13Connection {
             pos += 4 + hlen;
         }
 
-        // App traffic secrets (RFC 8446 §7.1): derived from the transcript up to
-        // (but not including) the client's Finished.
-        //   app_master = HKDF-Extract(derived, 0)   // no PSK
-        //   client_app = Derive-Secret(app_master, "c ap traffic", CH...Finished(server))
-        //   server_app = Derive-Secret(app_master, "s ap traffic", CH...Finished(server))
-        let app_master = hkdf_extract(&derived, &[], sha384);
-        let client_app_secret = derive_secret(&app_master, "c ap traffic", &transcript, sha384);
+        // Master secret (OpenSSL): preextract_ms = Expand-Label(handshake_secret,
+        // "derived", SHA256(""), HashLen); master_secret = Extract(preextract_ms, 0*HashLen).
+        let preextract_ms = hkdf_expand_label(&hs_master, "derived", &empty_hash, hash_len, sha384);
+        let app_master = hkdf_extract(&preextract_ms, &zero_ikm, sha384);
+
+        // Server app traffic secret uses the transcript up to (and including) the
+        // server's Finished — the client's Finished is not yet in it.
         let server_app_secret = derive_secret(&app_master, "s ap traffic", &transcript, sha384);
-        let client_app_key = hkdf_expand_label(&client_app_secret, "key", &[], kl, sha384);
-        let client_app_iv = hkdf_expand_label(&client_app_secret, "iv", &[], 12, sha384);
         let server_app_key = hkdf_expand_label(&server_app_secret, "key", &[], kl, sha384);
         let server_app_iv = hkdf_expand_label(&server_app_secret, "iv", &[], 12, sha384);
 
-        // Send our Finished (encrypted with client_hs_key, seq continues from CH=0 → Finished=1)
+        // Client app traffic secret uses the SAME transcript (CH..server Finished),
+        // NOT the client's Finished. RFC 8446 §7.1: both "c ap traffic" and
+        // "s ap traffic" hash the transcript up to the server's Finished. Deriving
+        // it after appending our Finished makes the server's matching derivation
+        // mismatch -> server fails to decrypt our app data (fatal bad_record_mac).
+        let client_app_secret = derive_secret(&app_master, "c ap traffic", &transcript, sha384);
+        let client_app_key = hkdf_expand_label(&client_app_secret, "key", &[], kl, sha384);
+        let client_app_iv = hkdf_expand_label(&client_app_secret, "iv", &[], 12, sha384);
+        eprintln!("DBG app_master={:02x?}", &app_master);
+        eprintln!("DBG server_app_secret={:02x?}", &server_app_secret);
+        eprintln!("DBG client_app_secret=*** {:02x?}", &client_app_secret);
+        eprintln!("DBG client_app_key={:02x?}", &client_app_key);
+        let th_app = if sha384 { digest(&SHA384, &transcript).as_ref().to_vec() } else { digest(&SHA256, &transcript).as_ref().to_vec() };
+        eprintln!("DBG app_transcript_len={} th={:02x?}", transcript.len(), &th_app);
+        std::fs::write("/tmp/transcript.bin", &transcript).ok();
+
+        // Send our Finished (encrypted with client_hs_key, seq=0).
         let finished_key = hkdf_expand_label(&client_hs_secret, "finished", &[], if sha384 { 48 } else { 32 }, sha384);
         let th = if sha384 { digest(&SHA384, &transcript).as_ref().to_vec() } else { digest(&SHA256, &transcript).as_ref().to_vec() };
         let verify_data = sign(&Key::new(if sha384 { HMAC_SHA384 } else { HMAC_SHA256 }, &finished_key), &th).as_ref().to_vec();
@@ -601,17 +684,39 @@ impl Tls13Connection {
         finished_body.push(HS_FINISHED);
         finished_body.extend_from_slice(&(verify_data.len() as u32).to_be_bytes()[1..]);
         finished_body.extend_from_slice(&verify_data);
+        std::fs::write("/tmp/finished_body.bin", &finished_body).ok();
+        std::fs::write("/tmp/verify_data.bin", &verify_data).ok();
+        std::fs::write("/tmp/finished_key.bin", &finished_key).ok();
+        eprintln!("DBG finished_key={:02x?} verify_data={:02x?}", &finished_key, &verify_data);
         // Encrypt with client_hs_key, nonce = client_hs_iv XOR client_write_seq (seq=0).
         // The client_hs write counter starts at 0 for the first encrypted record.
         // The ClientHello and CCS are plaintext and don't increment it.
         // TLS 1.3 records use legacy version 0x0303 in the record header (RFC 8446 §4).
         let nonce = xor_iv_seq(&client_hs_iv, 0);
-        let aad = record_header(CT_APP, VER_TLS12, finished_body.len() + 16);
+        // Wire record = AEAD(content || inner_content_type || padding) || tag.
+        // The Finished is a handshake message, so the inner content type is 0x16.
+        let aad = record_header(CT_APP, VER_TLS12, finished_body.len() + 1 + 16);
         let seal = LessSafeKey::new(UnboundKey::new(aead.alg(), &client_hs_key).map_err(|e| format!("seal key: {}", e))?);
-        let mut buf = Vec::with_capacity(finished_body.len() + 16);
+        let mut buf = Vec::with_capacity(finished_body.len() + 1 + 16);
         buf.extend_from_slice(&finished_body);
-        buf.extend_from_slice(&[0u8; 16]);
-        let _ = seal.seal_in_place_separate_tag(Nonce::try_assume_unique_for_key(&nonce).map_err(|e| format!("nonce: {}", e))?, Aad::from(&aad), &mut buf);
+        buf.push(CT_HANDSHAKE); // inner content type = handshake (0x16)
+        // seal_in_place_separate_tag encrypts the plaintext in place and returns
+        // the tag separately. Appending the returned tag (instead of leaving a
+        // zero placeholder that ring CTR-encrypts into the wire tag) keeps the
+        // GHASH input to exactly the ciphertext with lenC = ct_len*8, matching
+        // TLS 1.3 AEAD (RFC 8446 §4.4).
+        let tag = seal.seal_in_place_separate_tag(Nonce::try_assume_unique_for_key(&nonce).map_err(|e| format!("nonce: {}", e))?, Aad::from(&aad), &mut buf).map_err(|_| "seal failed".to_string())?;
+        buf.extend_from_slice(tag.as_ref());
+        {
+            let hdr = record_header(CT_APP, VER_TLS12, buf.len());
+            let mut wire = hdr.clone();
+            wire.extend_from_slice(&buf);
+            std::fs::write("/tmp/fin_rec.bin", &wire).ok();
+            std::fs::write("/tmp/fin_key.bin", &client_hs_key).ok();
+            std::fs::write("/tmp/fin_iv.bin", &client_hs_iv).ok();
+            std::fs::write("/tmp/fin_aad.bin", &aad).ok();
+            eprintln!("DBG fin_rec_len={} fin_key={:02x?} fin_iv={:02x?}", wire.len(), &client_hs_key, &client_hs_iv);
+        }
         write_record(&mut stream, CT_APP, VER_TLS12, &buf)?;
         transcript.extend_from_slice(&finished_body);
 
@@ -628,19 +733,23 @@ impl Tls13Connection {
             // App records use the server_app write counter, which starts at 0
             // (separate from the server_hs write counter used for handshake).
             server_read_seq: 0,
+            alpn: negotiated_alpn,
         })
     }
 
     /// Send application data (encrypted with client_app_key).
     pub fn write_app(&mut self, data: &[u8]) -> Result<(), String> {
         let nonce = xor_iv_seq(&self.client_app_iv, self.client_write_seq);
-        // TLS 1.3 app records use legacy version 0x0303 in the record header.
-        let aad = record_header(CT_APP, VER_TLS12, data.len() + 16);
+        // Wire record = AEAD(content || inner_content_type || padding) || tag.
+        // App data's inner content type is 0x17.
+        let aad = record_header(CT_APP, VER_TLS12, data.len() + 1 + 16);
         let seal = LessSafeKey::new(UnboundKey::new(self.aead.alg(), &self.client_app_key).map_err(|e| format!("seal key: {}", e))?);
-        let mut buf = Vec::with_capacity(data.len() + 16);
+        let mut buf = Vec::with_capacity(data.len() + 1 + 16);
         buf.extend_from_slice(data);
-        buf.extend_from_slice(&[0u8; 16]);
-        let _ = seal.seal_in_place_separate_tag(Nonce::try_assume_unique_for_key(&nonce).map_err(|e| format!("nonce: {}", e))?, Aad::from(&aad), &mut buf);
+        buf.push(CT_APP); // inner content type = application data (0x17)
+        // Same as the Finished record: seal the plaintext, append the returned tag.
+        let tag = seal.seal_in_place_separate_tag(Nonce::try_assume_unique_for_key(&nonce).map_err(|e| format!("nonce: {}", e))?, Aad::from(&aad), &mut buf).map_err(|_| "seal failed".to_string())?;
+        buf.extend_from_slice(tag.as_ref());
         write_record(&mut self.stream, CT_APP, VER_TLS12, &buf)?;
         self.client_write_seq += 1;
         Ok(())
@@ -653,7 +762,11 @@ impl Tls13Connection {
             if ctype == CT_ALERT {
                 return Err(format!("server alert: {:?}", &rec));
             }
-            if ctype != CT_APP {
+            // TLS 1.3 app-epoch records may use outer content type 0x16 (handshake)
+            // even for application data — Fastly/Reddit does this. The handshake loop
+            // already consumed the real handshake records, so any 0x16 record here is
+            // app-epoch data (NST or h2 response). Accept both.
+            if ctype != CT_APP && ctype != CT_HANDSHAKE {
                 continue;
             }
             let nonce = xor_iv_seq(&self.server_app_iv, self.server_read_seq);
@@ -662,10 +775,39 @@ impl Tls13Connection {
             let aad = record_header(ctype, cver, rec.len());
             let open = LessSafeKey::new(UnboundKey::new(self.aead.alg(), &self.server_app_key).map_err(|e| format!("open key: {}", e))?);
             let mut buf = rec.clone();
-            let pt = open.open_in_place(Nonce::try_assume_unique_for_key(&nonce).map_err(|e| format!("nonce: {}", e))?, Aad::from(&aad), &mut buf)
+            eprintln!("DBG read_app raw rec len={} ctype=0x{:02x} cver=0x{:04x} seq={} first16={:02x?}", rec.len(), ctype, cver, self.server_read_seq, &rec[..rec.len().min(16)]);
+            let pt = open.open_in_place(Nonce::try_assume_unique_for_key(&nonce).map_err(|e| format!("decrypt app: {}", e))?, Aad::from(&aad), &mut buf)
                 .map_err(|e| format!("decrypt app: {}", e))?;
             self.server_read_seq += 1;
-            return Ok(pt.to_vec());
+            let stripped = strip_inner_plaintext(pt);
+            eprintln!("DBG read_app decrypted len={} first16={:02x?}", stripped.len(), &stripped[..stripped.len().min(16)]);
+            if self.server_read_seq <= 6 {
+                let path = format!("/tmp/ws_rec{}.bin", self.server_read_seq);
+                std::fs::write(&path, &stripped).ok();
+                eprintln!("DBG read_app wrote {} ({} bytes)", path, stripped.len());
+            }
+            // TLS 1.3 servers send NewSessionTicket (handshake type 0x04) inside
+            // app-epoch records, often multiple coalesced into one record (e.g.
+            // example.com sends two 214-byte NSTs in a single 428-byte record).
+            // The h2 parser must not see them as frame data, so strip every
+            // leading NST message, not just the first.
+            let mut data = stripped;
+            loop {
+                if data.len() >= 4 && data[0] == 0x04 {
+                    let nst_len = ((data[1] as usize) << 16) | ((data[2] as usize) << 8) | (data[3] as usize);
+                    let nst_total = 4 + nst_len;
+                    if nst_total <= data.len() {
+                        data = data[nst_total..].to_vec();
+                        continue;
+                    }
+                }
+                break;
+            }
+            if data.is_empty() {
+                continue; // pure NST(s) — skip this record and read the next
+            }
+            eprintln!("DBG read_app stripped NSTs, returning {} bytes first8={:02x?}", data.len(), &data[..data.len().min(8)]);
+            return Ok(data);
         }
     }
 
@@ -684,8 +826,14 @@ impl Tls13Connection {
         let mut buf = Vec::new();
         loop {
             match self.read_app() {
-                Ok(rec) => buf.extend_from_slice(&rec),
-                Err(_) => break, // EOF / close_notify / alert: response is complete
+                Ok(rec) => {
+                    eprintln!("DBG read_to_close rec len={} first8={:02x?} server_read_seq={}", rec.len(), &rec[..rec.len().min(8)], self.server_read_seq);
+                    buf.extend_from_slice(&rec);
+                }
+                Err(e) => {
+                    eprintln!("DBG read_to_close err={} server_read_seq={}", e, self.server_read_seq);
+                    break; // EOF / close_notify / alert: response is complete
+                }
             }
         }
         Ok(buf)
@@ -748,6 +896,27 @@ fn parse_has_finished(hs_buf: &[u8]) -> bool {
     false
 }
 
+/// Strip the TLS 1.3 inner plaintext framing from an AEAD-decrypted record.
+///
+/// RFC 8446 §5.2: the AEAD plaintext of a record is
+///     content || inner_content_type (1 octet) || padding (0+ octets of 0x00)
+/// where inner_content_type is 0x15 (alert), 0x16 (handshake) or 0x17 (app data).
+/// The receiver strips trailing 0x00 padding, then drops the one content-type
+/// octet; what remains is the actual content. The content-type octet is never
+/// 0x00 (only 0x15, 0x16, 0x17 in TLS 1.3), so stripping the trailing zero
+/// run always lands exactly on the content-type byte.
+fn strip_inner_plaintext(pt: &[u8]) -> Vec<u8> {
+    let mut end = pt.len();
+    while end > 0 && pt[end - 1] == 0x00 {
+        end -= 1;
+    }
+    if end == 0 {
+        return Vec::new();
+    }
+    // pt[..end-1] is the content; pt[end-1] is the inner content type.
+    pt[..end - 1].to_vec()
+}
+
 /// Rebuild a ClientHello with a specific keypair (for the ECDH path).
 fn build_client_hello_wire_with_key(host: &str, profile: &FingerprintProfile, _secret: &EphemeralSecret, pubkey: &PublicKey) -> Vec<u8> {
     let mut random = [0u8; 32];
@@ -781,7 +950,8 @@ fn build_client_hello_wire_with_key(host: &str, profile: &FingerprintProfile, _s
     exts.extend_from_slice(&ext_ec_point_formats(&profile.point_formats));
     exts.extend_from_slice(&build_extension(EXT_SESSION_TICKET, &[]));
     exts.extend_from_slice(&ext_compress_certificate(&[0x01, 0x02]));
-    // PSK key exchange modes: psk_dhe_ke (mode 1), required by TLS 1.3 servers
+    // PSK key exchange modes: psk_dhe_ke (mode 1), required by TLS 1.3 servers.
+    // Chrome 120 doesn't include this extension, but it's safe for interoperability.
     exts.extend_from_slice(&build_extension(0x002D, &[0x01, 0x01]));
 
     body.extend_from_slice(&((exts.len()) as u16).to_be_bytes());

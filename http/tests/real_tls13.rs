@@ -31,3 +31,13 @@ fn test_tls13_real_httpbin() {
     let resp = client.send(req).expect("TLS 1.3 fetch of httpbin failed");
     assert_eq!(resp.status.code, 200, "expected 200, got {}", resp.status.code);
 }
+
+#[test]
+fn test_h2_local() {
+    let mut client = HttpClient::new(chrome_120_linux());
+    let req = Request::get("https://127.0.0.1:8443/".to_string());
+    let resp = client.send(req).expect("local h2 fetch failed");
+    assert_eq!(resp.status.code, 200, "expected 200, got {}", resp.status.code);
+    let body = String::from_utf8_lossy(&resp.body);
+    assert!(body.contains("Local h2 OK"), "body: {}", body);
+}

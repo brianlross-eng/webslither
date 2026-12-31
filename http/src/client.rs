@@ -64,6 +64,33 @@ pub struct HttpClient {
     pub user_agent: String,
 }
 
+/// Parse a full HTTP/2 response byte stream (server frames only, no preface)
+/// into (status, headers, body). Decodes HEADERS/CONTINUATION via the minimal
+/// HPACK decoder (now Huffman-aware) and concatenates DATA frames.
+///
+/// Dead code: kept as a convenience for debugging raw frame dumps; the
+/// live path uses `h2::read_response` which streams frames as they arrive.
+#[allow(dead_code)]
+fn parse_h2_raw(raw: &[u8]) -> Result<(u16, Vec<(String, String)>, Vec<u8>), HttpError> {
+    let mut acc = raw.to_vec();
+    let mut status: Option<u16> = None;
+    let mut headers: Vec<(String, String)> = Vec::new();
+    let mut body: Vec<u8> = Vec::new();
+    for fr in crate::h2::parse_frames(&mut acc) {
+        match fr.type_ {
+            0x1 | 0x9 => { // HEADERS | CONTINUATION
+                let (st, hs) = crate::h2::decode_headers(&fr.payload);
+                if st.is_some() { status = st; }
+                headers.extend(hs);
+            }
+            0x0 => { body.extend_from_slice(&fr.payload); } // DATA
+            _ => {}
+        }
+    }
+    let code = status.ok_or_else(|| HttpError::ParseError("HTTP/2 response had no :status".to_string()))?;
+    Ok((code, headers, body))
+}
+
 impl HttpClient {
     pub fn new(profile: &'static FingerprintProfile) -> HttpClient {
         // Use the real UA from the profile's header set, not profile.name
@@ -173,18 +200,48 @@ impl HttpClient {
     /// that puts the profile's Chrome-exact ClientHello on the wire (Chrome's
     /// cipher order, KEM groups, extension set + order), bypassing rustls'
     /// ClientHello generation. The server sees the fingerprint bytes.
+    ///
+    /// After the handshake we branch on the negotiated ALPN: "h2" drives a
+    /// minimal HTTP/2 client (connection preface + SETTINGS + HEADERS + DATA,
+    /// HPACK literal encoding); anything else (including no ALPN) uses the
+    /// HTTP/1.1 wire with `Connection: close`.
     fn raw_fetch(
         &self,
         parsed: &ParsedUrl,
-        raw_request: &[u8],
+        method: &str,
+        headers: &[(String, String)],
+        body: &[u8],
     ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), HttpError> {
         if parsed.scheme == "https" {
             let mut tls = crate::tls13::Tls13Connection::connect(&parsed.host, parsed.port, self.profile)
                 .map_err(|e| HttpError::Network(format!("TLS 1.3 handshake: {}", e)))?;
-            tls.write_request(raw_request)
+            eprintln!("DBG ALPN negotiated: {:?}", tls.alpn);
+            if tls.alpn == "h2" {
+                let wire = crate::h2::build_request(method, "https", &parsed.host, &parsed.path, headers, body);
+                eprintln!("DBG h2 wire ({} bytes): {:02x?}", wire.len(), &wire[..wire.len().min(128)]);
+                std::fs::write("/tmp/ws_h2_wire.bin", &wire).ok();
+                tls.write_request(&wire)
+                    .map_err(|e| HttpError::Network(format!("write h2: {}", e)))?;
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                // Stream records one at a time through the h2 frame parser, stopping
+                // at END_STREAM on stream 1. read_to_close would instead dump
+                // whatever accumulated after the socket timeout, which for h2
+                // servers (keep-alive, no close) is just the SETTINGS frame.
+                let (code, resp_headers, resp_body) =
+                    crate::h2::read_response(|| tls.read_app())
+                        .map_err(HttpError::ParseError)?;
+                eprintln!("DBG h2 response: status={} headers={} body_len={}", code, resp_headers.len(), resp_body.len());
+                return Ok((code, resp_headers, resp_body));
+            }
+            // HTTP/1.1 over TLS.
+            let raw_request = HttpClient::build_http11_wire(method, parsed, headers, body);
+            tls.write_request(&raw_request)
                 .map_err(|e| HttpError::Network(format!("TLS write: {}", e)))?;
+            std::thread::sleep(std::time::Duration::from_millis(500));
             let raw_response = tls.read_to_close()
                 .map_err(|e| HttpError::Network(format!("TLS read: {}", e)))?;
+            eprintln!("DBG raw_response len={} first16={:02x?}", raw_response.len(), &raw_response[..raw_response.len().min(16)]);
+            std::fs::write("/tmp/ws_resp.bin", &raw_response).ok();
             return HttpClient::parse_http_response(&raw_response);
         }
 
@@ -205,7 +262,8 @@ impl HttpClient {
             .map_err(|e| HttpError::Network(format!("set_write_timeout: {}", e)))?;
         let _ = tcp.set_nodelay(true);
 
-        tcp.write_all(raw_request)
+        let raw_request = HttpClient::build_http11_wire(method, parsed, headers, body);
+        tcp.write_all(&raw_request)
             .map_err(|e| HttpError::Network(format!("Request write: {}", e)))?;
         tcp.flush()
             .map_err(|e| HttpError::Network(format!("Flush: {}", e)))?;
@@ -235,6 +293,22 @@ impl HttpClient {
         }
 
         HttpClient::parse_http_response(&raw_response)
+    }
+
+    /// Build the HTTP/1.1 wire request (request line + headers + body).
+    fn build_http11_wire(method: &str, parsed: &ParsedUrl, headers: &[(String, String)], body: &[u8]) -> Vec<u8> {
+        let mut raw = format!(
+            "{} {} HTTP/1.1\r\nHost: {}\r\n",
+            method, parsed.path, parsed.host
+        );
+        for (name, value) in headers {
+            raw.push_str(&format!("{}: {}\r\n", name, value));
+        }
+        raw.push_str("Connection: close\r\n");
+        raw.push_str("\r\n");
+        let mut out = raw.into_bytes();
+        out.extend_from_slice(body);
+        out
     }
 
     /// Split a raw HTTP/1.1 response into status, headers and body, handling
@@ -347,23 +421,10 @@ impl HttpClient {
                 req_headers.push((name.clone(), value.clone()));
             }
 
-            // Build the raw HTTP/1.1 request. Connection: close lets us read
-            // the response to EOF.
-            let mut raw = format!(
-                "{} {} HTTP/1.1\r\nHost: {}\r\n",
-                request.method.as_str(),
-                parsed.path,
-                parsed.host
-            );
-            for (name, value) in &req_headers {
-                raw.push_str(&format!("{}: {}\r\n", name, value));
-            }
-            raw.push_str("Connection: close\r\n");
-            raw.push_str("\r\n");
-            let mut raw_request = raw.into_bytes();
-            raw_request.extend_from_slice(&request.body);
-
-            let (status_code, resp_headers, body) = self.raw_fetch(&parsed, &raw_request)?;
+            // raw_fetch chooses HTTP/2 (if the server negotiated h2) or the
+            // HTTP/1.1 wire (Connection: close) based on the negotiated ALPN.
+            let (status_code, resp_headers, body) =
+                self.raw_fetch(&parsed, request.method.as_str(), &req_headers, &request.body)?;
             let status = HttpClient::make_status(status_code);
 
             let cookies = self.extract_cookies(&resp_headers, &domain);
