@@ -758,7 +758,7 @@ impl Tls13Connection {
     /// Read one application-data record (decrypted).
     pub fn read_app(&mut self) -> Result<Vec<u8>, String> {
         loop {
-            let (ctype, cver, rec) = read_record(&mut self.stream)?;
+            let (ctype, _cver, rec) = read_record(&mut self.stream)?;
             if ctype == CT_ALERT {
                 return Err(format!("server alert: {:?}", &rec));
             }
@@ -771,16 +771,28 @@ impl Tls13Connection {
             }
             let nonce = xor_iv_seq(&self.server_app_iv, self.server_read_seq);
             // AAD = the record header exactly as the server sent it. TLS 1.3
-            // servers use legacy version 0x0303 in the record header.
-            let aad = record_header(ctype, cver, rec.len());
-            let open = LessSafeKey::new(UnboundKey::new(self.aead.alg(), &self.server_app_key).map_err(|e| format!("open key: {}", e))?);
-            let mut buf = rec.clone();
-            eprintln!("DBG read_app raw rec len={} ctype=0x{:02x} cver=0x{:04x} seq={} first16={:02x?}", rec.len(), ctype, cver, self.server_read_seq, &rec[..rec.len().min(16)]);
-            let pt = open.open_in_place(Nonce::try_assume_unique_for_key(&nonce).map_err(|e| format!("decrypt app: {}", e))?, Aad::from(&aad), &mut buf)
-                .map_err(|e| format!("decrypt app: {}", e))?;
+            // servers use legacy version 0x0303 in the record header, but some
+            // (notably Fastly/Cloudflare-origin) emit 0x0304 in the AAD. Try
+            // both on first failure; log which version succeeded.
+            let aad_versions: [u16; 2] = [0x0303, 0x0304];
+            let mut pt: Vec<u8> = rec.clone();
+            let mut used_ver = None;
+            for &ver in &aad_versions {
+                let aad = record_header(ctype, ver, rec.len());
+                let open = LessSafeKey::new(UnboundKey::new(self.aead.alg(), &self.server_app_key).map_err(|e| format!("open key: {}", e))?);
+                let mut test_buf = rec.clone();
+                if open.open_in_place(Nonce::try_assume_unique_for_key(&nonce).map_err(|e| format!("decrypt app: {}", e))?, Aad::from(&aad), &mut test_buf).is_ok() {
+                    pt = test_buf;
+                    used_ver = Some(ver);
+                    break;
+                }
+                eprintln!("DBG read_app seq={} rec_len={} ctype=0x{:02x} aad_ver=0x{:04x} fail", self.server_read_seq, rec.len(), ctype, ver);
+            }
+            let used_ver = used_ver.ok_or_else(|| format!("decrypt app: no AAD version matched (tried 0x0303, 0x0304)"))?;
+            eprintln!("DBG read_app seq={} rec_len={} ctype=0x{:02x} aad_ver=0x{:04x} ok seq++", self.server_read_seq, rec.len(), ctype, used_ver);
             self.server_read_seq += 1;
-            let stripped = strip_inner_plaintext(pt);
-            eprintln!("DBG read_app decrypted len={} first16={:02x?}", stripped.len(), &stripped[..stripped.len().min(16)]);
+            let stripped = strip_inner_plaintext(&pt);
+            eprintln!("DBG read_app decrypted len={} first16={:02x?} aad_ver=0x{:04x}", stripped.len(), &stripped[..stripped.len().min(16)], used_ver);
             if self.server_read_seq <= 6 {
                 let path = format!("/tmp/ws_rec{}.bin", self.server_read_seq);
                 std::fs::write(&path, &stripped).ok();
