@@ -330,6 +330,22 @@ impl Page {
         }
         None
     }
+
+    /// Check whether this page looks like a bot-challenge / interstitial
+    /// (status 503/202/4xx, tiny body, known challenge markers).
+    /// Returns `true` when the page likely needs JS resolution before
+    /// the real content is available.
+    pub fn is_challenge_page(&self) -> bool {
+        // Known challenge status codes
+        if self.status == 503 || self.status == 202 || (self.status >= 400 && self.status < 500) {
+            return self.html.len() < 10_000;
+        }
+        // Tiny bodies with script tags are also likely challenges
+        if self.html.len() < 5_000 && self.html.contains("<script") {
+            return true;
+        }
+        false
+    }
 }
 
 /// Parse HTML and run every tree extractor. Runs on the dom-owned

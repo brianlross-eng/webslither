@@ -131,7 +131,7 @@ impl HttpClient {
         self
     }
 
-    fn extract_domain(url: &str) -> Option<String> {
+    pub fn extract_domain(url: &str) -> Option<String> {
         let url = url.strip_prefix("https://").unwrap_or_else(|| url.strip_prefix("http://").unwrap_or(url));
         let domain = url.split('/').next()?.split(':').next()?;
         if domain.is_empty() {

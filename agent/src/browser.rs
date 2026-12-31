@@ -166,11 +166,13 @@ impl Browser {
             }
         }).collect();
 
-        // Execute scripts (external src= fetched first, then inline) to
-        // handle challenge pages
-        self.run_page_scripts(&mut page);
+        // Resolve bot-challenge / CAPTCHA interstitial pages by looping
+        // script execution + re-fetch until the page clears or we exhaust
+        // retries.  Amazon's CloudFront challenge typically needs 2-3 cycles;
+        // Reddit needs none (it returns 200 immediately).
+        self.resolve_challenge_page(&mut page)?;
 
-        // Track navigation state — use the final URL from the response
+        // Track navigation state
         self.current_url = Some(response.url.clone());
         self.last_forms = page.forms.clone();
 
@@ -302,7 +304,7 @@ impl Browser {
                     path: c.path.clone(),
                 }
             }).collect();
-            self.run_page_scripts(&mut page);
+            self.resolve_challenge_page(&mut page)?;
 
             // Track navigation state — use final URL from response
             self.current_url = Some(response.url.clone());
@@ -383,7 +385,7 @@ impl Browser {
             }
         }).collect();
 
-        self.run_page_scripts(&mut page);
+        self.resolve_challenge_page(&mut page)?;
 
         self.current_url = Some(response.url.clone());
         self.last_forms = page.forms.clone();
@@ -429,6 +431,127 @@ impl Browser {
             }
         }
         let _ = page.execute_scripts_with(external);
+    }
+
+    /// Resolve a bot-challenge / CAPTCHA interstitial page.
+    ///
+    /// Detection criteria (in `Page::is_challenge_page`):
+    /// - Status 503, 202, or 4xx with body < 10 KB
+    /// - Body < 5 KB with <script> tags
+    ///
+    /// Resolution loop:
+    /// 1. Execute inline + external scripts (runs challenge JS)
+    /// 2. Extract cookies from the JS engine and sync them back
+    /// 3. Re-fetch the page
+    /// 4. If still a challenge, repeat up to MAX_RETRY attempts
+    /// 5. If the page clears, return early
+    ///
+    /// This handles Amazon's CloudFront JS challenge: the challenge page
+    /// serves a small script that sets `document.cookie`, then redirects
+    /// to the real content. Without this loop, `browser.fetch()` returns
+    /// the ~2 KB challenge interstitial; with it, the real 800 KB+ page
+    /// is returned after JS resolves the challenge.
+    fn resolve_challenge_page(&mut self, page: &mut Page) -> Result<(), BrowserError> {
+        const MAX_RETRY: usize = 5;
+        let mut prev_status = page.status;
+        let mut prev_body_size = page.html.len();
+
+        for attempt in 0..MAX_RETRY {
+            if !page.is_challenge_page() {
+                break;
+            }
+            self.verbose_log(&format!(
+                "Challenge page detected (attempt {}/{}): status={}, body={}B",
+                attempt + 1, MAX_RETRY, page.status, page.html.len()
+            ));
+
+            // Execute scripts to resolve the challenge
+            self.run_page_scripts(page);
+
+            // Sync JS-extracted cookies back into the browser jar
+            for (name, value) in page.get_cookies() {
+                let domain = HttpClient::extract_domain(&page.url).unwrap_or_default();
+                self.cookie_jar.add_cookie(crate::http::types::Cookie {
+                    name,
+                    value,
+                    domain,
+                    path: "/".to_string(),
+                    expires: None,
+                    max_age: None,
+                    max_age_created_at: None,
+                    secure: false,
+                    http_only: false,
+                    same_site: None,
+                });
+            }
+            self.sync_browser_jar_to_client();
+
+            // Re-fetch the page with new cookies
+            let response = self.client.get(page.url.clone())
+                .map_err(|e| BrowserError::HttpError(e.to_string()))?;
+
+            page.status = response.status.code;
+            page.status_text = response.status.reason.to_string();
+            page.headers = response.headers.clone();
+            page.cookies = response.cookies.iter().map(|c| {
+                CookieInfo {
+                    name: c.name.clone(),
+                    value: c.value.clone(),
+                    domain: c.domain.clone(),
+                    path: c.path.clone(),
+                }
+            }).collect();
+            page.html = String::from_utf8_lossy(&response.body).to_string();
+
+            // Re-parse the DOM with the new HTML
+            *page = Page::from_html_with_profile(
+                page.html.clone(),
+                response.url.clone(),
+                self.navigator_profile_name(),
+            );
+            page.status = response.status.code;
+            page.status_text = response.status.reason.to_string();
+            page.headers = response.headers;
+            page.cookies = response.cookies.iter().map(|c| {
+                CookieInfo {
+                    name: c.name.clone(),
+                    value: c.value.clone(),
+                    domain: c.domain.clone(),
+                    path: c.path.clone(),
+                }
+            }).collect();
+            self.sync_client_jar_to_browser();
+
+            self.verbose_log(&format!(
+                "After retry: status={}, body={}B",
+                page.status, page.html.len()
+            ));
+
+            // Progress check: if status improved or body grew significantly,
+            // run one more cycle of scripts before re-checking
+            let status_improved = response.status.code < prev_status;
+            let body_grew = page.html.len() > prev_body_size * 2;
+            if status_improved || body_grew {
+                prev_status = response.status.code;
+                prev_body_size = page.html.len();
+                continue;
+            }
+            // No progress — stop retrying
+            break;
+        }
+
+        self.verbose_log(&format!(
+            "Challenge resolution complete: status={}, body={}B, is_challenge={}",
+            page.status, page.html.len(), page.is_challenge_page()
+        ));
+
+        Ok(())
+    }
+
+    fn verbose_log(&self, msg: &str) {
+        if self.verbose {
+            eprintln!("[webslither] {}", msg);
+        }
     }
 }
 
