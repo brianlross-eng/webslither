@@ -16,6 +16,7 @@ use fingerprint::client_hello::{build_client_hello, compute_ja3, compute_ja4};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
+use flate2;
 
 /// A parsed URL: scheme, host, port, path.
 struct ParsedUrl {
@@ -57,7 +58,10 @@ impl ParsedUrl {
 pub struct HttpClient {
     pub profile: &'static FingerprintProfile,
     pub cookie_jar: CookieJar,
+    /// Overall request timeout in ms (default 30s).
     pub timeout_ms: u64,
+    /// Dedicated connection timeout. Defaults to `timeout_ms / 2` when not set explicitly.
+    pub timeout_connect_ms: Option<u64>,
     pub max_redirects: u32,
     pub follow_redirects: bool,
     pub verify_tls: bool,
@@ -99,6 +103,7 @@ impl HttpClient {
             profile,
             cookie_jar: CookieJar::new(),
             timeout_ms: 30_000,
+            timeout_connect_ms: None,
             max_redirects: 10,
             follow_redirects: true,
             verify_tls: true,
@@ -112,6 +117,11 @@ impl HttpClient {
 
     pub fn with_timeout(mut self, timeout_ms: u64) -> HttpClient {
         self.timeout_ms = timeout_ms;
+        self
+    }
+
+    pub fn with_connect_timeout(mut self, timeout_ms: u64) -> HttpClient {
+        self.timeout_connect_ms = Some(timeout_ms);
         self
     }
 
@@ -246,6 +256,7 @@ impl HttpClient {
         }
 
         // Plain HTTP over TCP.
+        let conn_timeout = self.timeout_connect_ms.unwrap_or(self.timeout_ms / 2);
         let timeout = Duration::from_millis(self.timeout_ms);
         let addrs: Vec<_> = (parsed.host.as_str(), parsed.port)
             .to_socket_addrs()
@@ -254,7 +265,7 @@ impl HttpClient {
         if addrs.is_empty() {
             return Err(HttpError::Network(format!("No addresses for {}", parsed.host)));
         }
-        let mut tcp = TcpStream::connect_timeout(&addrs[0], timeout)
+        let mut tcp = TcpStream::connect_timeout(&addrs[0], Duration::from_millis(conn_timeout))
             .map_err(|e| HttpError::Network(format!("Connect {}:{} failed: {}", parsed.host, parsed.port, e)))?;
         tcp.set_read_timeout(Some(timeout))
             .map_err(|e| HttpError::Network(format!("set_read_timeout: {}", e)))?;
@@ -356,6 +367,18 @@ impl HttpClient {
             }
         }
 
+        // Decompress if content-encoding is gzip/deflate
+        let encoding = headers.iter()
+            .find(|(n, _)| n.to_lowercase() == "content-encoding")
+            .map(|(_, v)| v.trim().to_lowercase())
+            .unwrap_or_default();
+        
+        if encoding.contains("gzip") {
+            if let Some(decompressed) = HttpClient::decompress_gzip(&body) {
+                body = decompressed;
+            }
+        }
+
         Ok((code, headers, body))
     }
 
@@ -387,6 +410,28 @@ impl HttpClient {
             }
         }
         Ok(out)
+    }
+
+    /// Decompress a gzip-compressed body (RFC 1952).
+    fn decompress_gzip(data: &[u8]) -> Option<Vec<u8>> {
+        use std::io::Read;
+        let mut decoder = flate2::read::GzDecoder::new(data);
+        let mut out = Vec::new();
+        if decoder.read_to_end(&mut out).is_ok() && !out.is_empty() {
+            return Some(out);
+        }
+        let mut decoder = flate2::read::ZlibDecoder::new(data);
+        let mut out = Vec::new();
+        if decoder.read_to_end(&mut out).is_ok() && !out.is_empty() {
+            return Some(out);
+        }
+        let mut decoder = flate2::read::DeflateDecoder::new(data);
+        let mut out = Vec::new();
+        if decoder.read_to_end(&mut out).is_ok() && !out.is_empty() {
+            return Some(out);
+        }
+        eprintln!("DBG client.rs decompress_gzip: all decoders failed for {} bytes", data.len());
+        None
     }
 
     /// Send a request over real TCP+TLS. Redirects, cookies and the cookie
@@ -659,6 +704,48 @@ mod live_tests {
                 assert!(body.contains("<title>"), "amazon response has no title tag");
             }
             Err(e) => panic!("Amazon real fetch failed: {:?}", e),
+        }
+    }
+
+    #[test]
+    fn test_fetch_httpbin_real() {
+        if !outbound_network_available("httpbin.org") {
+            println!("SKIPPED test_fetch_httpbin_real: no outbound network");
+            return;
+        }
+        let mut client = HttpClient::default();
+        let resp = client.get("https://httpbin.org/get".to_string());
+        match resp {
+            Ok(r) => {
+                let body = String::from_utf8_lossy(&r.body).to_string();
+                println!("httpbin.org real: status={}, body_len={}", r.status.code, r.body.len());
+                assert_eq!(r.status.code, 200, "httpbin status {} - body: {}", r.status.code, &body[..body.len().min(500)]);
+                assert!(body.contains("\"url\""), "httpbin response missing url field");
+            }
+            Err(e) => panic!("httpbin.org fetch failed: {:?}", e),
+        }
+    }
+
+    #[test]
+    fn test_fetch_github_real() {
+        if !outbound_network_available("github.com") {
+            println!("SKIPPED test_fetch_github_real: no outbound network");
+            return;
+        }
+        let mut client = HttpClient::default();
+        let resp = client.get("https://github.com".to_string());
+        match resp {
+            Ok(r) => {
+                let body = String::from_utf8_lossy(&r.body).to_string();
+                println!("github.com real: status={}, body_len={}", r.status.code, r.body.len());
+                if !r.body.is_empty() {
+                    println!("github body first 200 bytes: {:?}", &r.body[..r.body.len().min(200)]);
+                    println!("github body last 200 bytes: {:?}", &r.body[r.body.len().saturating_sub(200)..]);
+                }
+                assert!(r.status.code == 200 || r.status.code == 301, "github status {}", r.status.code);
+                assert!(body.contains("<title>"), "github response has no title");
+            }
+            Err(e) => panic!("github.com fetch failed: {:?}", e),
         }
     }
 }

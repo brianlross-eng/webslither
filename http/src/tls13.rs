@@ -930,6 +930,7 @@ fn strip_inner_plaintext(pt: &[u8]) -> Vec<u8> {
 }
 
 /// Rebuild a ClientHello with a specific keypair (for the ECDH path).
+#[allow(unused_variables)]
 fn build_client_hello_wire_with_key(host: &str, profile: &FingerprintProfile, _secret: &EphemeralSecret, pubkey: &PublicKey) -> Vec<u8> {
     let mut random = [0u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut random);

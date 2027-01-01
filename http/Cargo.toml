@@ -8,3 +8,4 @@ fingerprint = { path = "../fingerprint" }
 ring = { workspace = true }
 x25519-dalek = { workspace = true }
 rand = { workspace = true }
+flate2.workspace = true

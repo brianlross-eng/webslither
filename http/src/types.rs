@@ -269,8 +269,11 @@ impl Cookie {
                     "path" => cookie.path = val,
                     "expires" => cookie.expires = parse_expires(&val),
                     "max-age" => {
-                        cookie.max_age = val.parse().ok();
-                        cookie.max_age_created_at = Some(Cookie::now_secs());
+                        let val_i64: i64 = val.parse().unwrap_or(0);
+                        cookie.max_age = Some(val_i64);
+                        if val_i64 > 0 {
+                            cookie.max_age_created_at = Some(Cookie::now_secs());
+                        }
                     }
                     "secure" => cookie.secure = true,
                     "httponly" => cookie.http_only = true,
