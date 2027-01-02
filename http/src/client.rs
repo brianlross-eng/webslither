@@ -221,7 +221,7 @@ impl HttpClient {
         method: &str,
         headers: &[(String, String)],
         body: &[u8],
-    ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), HttpError> {
+    ) -> Result<(u16, HttpVersion, Vec<(String, String)>, Vec<u8>), HttpError> {
         if parsed.scheme == "https" {
             let mut tls = crate::tls13::Tls13Connection::connect(&parsed.host, parsed.port, self.profile)
                 .map_err(|e| HttpError::Network(format!("TLS 1.3 handshake: {}", e)))?;
@@ -241,7 +241,7 @@ impl HttpClient {
                     crate::h2::read_response(|| tls.read_app())
                         .map_err(HttpError::ParseError)?;
                 eprintln!("DBG h2 response: status={} headers={} body_len={}", code, resp_headers.len(), resp_body.len());
-                return Ok((code, resp_headers, resp_body));
+                return Ok((code, HttpVersion::Http2, resp_headers, resp_body));
             }
             // HTTP/1.1 over TLS.
             let raw_request = HttpClient::build_http11_wire(method, parsed, headers, body);
@@ -252,7 +252,7 @@ impl HttpClient {
                 .map_err(|e| HttpError::Network(format!("TLS read: {}", e)))?;
             eprintln!("DBG raw_response len={} first16={:02x?}", raw_response.len(), &raw_response[..raw_response.len().min(16)]);
             std::fs::write("/tmp/ws_resp.bin", &raw_response).ok();
-            return HttpClient::parse_http_response(&raw_response);
+            return HttpClient::parse_http_response(&raw_response).map(|(c, h, b)| (c, HttpVersion::Http11, h, b));
         }
 
         // Plain HTTP over TCP.
@@ -303,7 +303,7 @@ impl HttpClient {
             }
         }
 
-        HttpClient::parse_http_response(&raw_response)
+        HttpClient::parse_http_response(&raw_response).map(|(c, h, b)| (c, HttpVersion::Http11, h, b))
     }
 
     /// Build the HTTP/1.1 wire request (request line + headers + body).
@@ -468,7 +468,7 @@ impl HttpClient {
 
             // raw_fetch chooses HTTP/2 (if the server negotiated h2) or the
             // HTTP/1.1 wire (Connection: close) based on the negotiated ALPN.
-            let (status_code, resp_headers, body) =
+            let (status_code, version, resp_headers, body) =
                 self.raw_fetch(&parsed, request.method.as_str(), &req_headers, &request.body)?;
             let status = HttpClient::make_status(status_code);
 
@@ -504,9 +504,10 @@ impl HttpClient {
                 return Err(HttpError::RedirectLoop);
             }
 
+            // Use the HTTP version returned by raw_fetch (Http2 for h2 ALPN, Http11 otherwise).
             return Ok(Response {
                 status,
-                version: HttpVersion::Http11,
+                version,
                 headers: resp_headers,
                 body,
                 url: current_url,

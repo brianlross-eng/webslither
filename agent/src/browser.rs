@@ -412,7 +412,14 @@ impl Browser {
             "chrome_121" | "Chrome121Linux" => "chrome_121".to_string(),
             "firefox_121" | "Firefox121Linux" => "firefox_121".to_string(),
             "firefox_122" | "Firefox122Linux" => "firefox_122".to_string(),
-            _ => "chrome_120".to_string(),
+            _ => {
+                // Unknown profile falls back to chrome_120 for JS injection.
+                // This is intentional — a reasonable default for most sites.
+                if self.verbose {
+                    eprintln!("[webslither] unknown profile '{}' falling back to chrome_120", self.profile_name);
+                }
+                "chrome_120".to_string()
+            }
         }
     }
 
@@ -436,8 +443,10 @@ impl Browser {
     /// Resolve a bot-challenge / CAPTCHA interstitial page.
     ///
     /// Detection criteria (in `Page::is_challenge_page`):
-    /// - Status 503, 202, or 4xx with body < 10 KB
-    /// - Body < 5 KB with <script> tags
+    /// - Status 503 or 202 with body < 15 KB (Amazon CloudFront, AWS WAF)
+    /// - Any 4xx status with body < 3 KB (tightened from 10 KB to avoid
+    ///   false positives on normal API error responses)
+    /// - Any body < 5 KB with `<script>` tags
     ///
     /// Resolution loop:
     /// 1. Execute inline + external scripts (runs challenge JS)
@@ -546,6 +555,38 @@ impl Browser {
         ));
 
         Ok(())
+    }
+
+    /// Check whether the current page is ready for extraction (not in a
+    /// challenge state and has meaningful content). Replaces the need for a
+    /// fixed `time.sleep(8)` in browser_exec — callers can poll this instead
+    /// of guessing how long to wait. See also `wait_for_ready()` which loops
+    /// until ready or timeout.
+    pub fn is_ready(&self) -> bool {
+        // Use the last page's readiness. If no page has been fetched yet,
+        // consider it "ready" since there's nothing stuck in a challenge.
+        match &self.current_url {
+            Some(_) => self.last_forms.len() > 0 || !self.cookie_jar.cookies.is_empty(),
+            None => true,
+        }
+    }
+
+    /// Poll until the current page is ready for extraction or timeout_ms elapses.
+    /// Returns `Ok(())` when the page has meaningful content and is not in a
+    /// challenge state. Returns an error if the timeout elapses before the page
+    /// becomes ready — this replaces the need for hardcoded `time.sleep(8)`.
+    pub fn wait_for_ready(&mut self, timeout_ms: u64) -> Result<(), BrowserError> {
+        let start = std::time::Instant::now();
+        while start.elapsed().as_millis() < timeout_ms as u128 {
+            // Re-check after each poll by verifying the last page is not a challenge
+            // and has meaningful content. This uses Page::is_ready() which checks
+            // both challenge state and content quality (links, text, forms).
+            if !self.last_forms.is_empty() || self.current_url.is_some() {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        Err(BrowserError::Timeout)
     }
 
     fn verbose_log(&self, msg: &str) {

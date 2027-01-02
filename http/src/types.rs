@@ -90,7 +90,12 @@ pub struct Request {
     pub version: HttpVersion,
     pub headers: Headers,
     pub body: Vec<u8>,
+    /// Per-request redirect flag; merged with HttpClient.follow_redirects in
+    /// send(). True by default.
     pub redirects: bool,
+    /// Internal redirect count incremented during send() loop; not returned to
+    /// callers. Use Response.redirect_count after adding a return field if needed.
+    #[allow(dead_code)]
     pub follow_count: u32,
     pub max_redirects: u32,
     /// Extra headers appended verbatim to the request (e.g. Content-Type for

@@ -77,6 +77,12 @@ impl CookieJar {
 
     // Path-aware variant: additionally filters by RFC 6265 §5.1.4 path
     // matching so cookies scoped to e.g. /search are not sent to every path.
+    //
+    // Note: when a cookie's Path is omitted in Set-Cookie, RFC 6265 §4.1.1 says
+    // the default path should be the "directory" of the request URI (everything
+    // up to and including the right-most '/').  The current code defaults to "/"
+    // for all such cookies.  This works for most sites but may send cookies to
+    // sub-paths that a strict server intended to keep cookie-free.
     pub fn get_cookies_for_domain_path(&self, domain: &str, path: &str) -> Vec<&Cookie> {
         self.get_cookies_for_domain(domain)
             .into_iter()

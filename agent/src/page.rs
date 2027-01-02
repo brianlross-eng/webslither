@@ -332,19 +332,45 @@ impl Page {
     }
 
     /// Check whether this page looks like a bot-challenge / interstitial
-    /// (status 503/202/4xx, tiny body, known challenge markers).
-    /// Returns `true` when the page likely needs JS resolution before
-    /// the real content is available.
+    /// (status 503/202, tiny body with challenge markers, or very small body
+    /// with script tags). Returns `true` when the page likely needs JS resolution
+    /// before the real content is available.
     pub fn is_challenge_page(&self) -> bool {
-        // Known challenge status codes
-        if self.status == 503 || self.status == 202 || (self.status >= 400 && self.status < 500) {
-            return self.html.len() < 10_000;
+        // Known challenge status codes — 503/202 are strong indicators of
+        // bot-interstitials (CloudFront, AWS WAF, etc.). Tightened threshold:
+        // real pages under these statuses are typically < 5 KB (pure JS
+        // interstitial). Normal 4xx pages (404, 403) use a tighter cap to
+        // avoid false positives on legitimate small error pages.
+        if self.status == 503 || self.status == 202 {
+            return self.html.len() < 15_000;
+        }
+        // Narrower 4xx trigger: body < 3 KB (was 10 KB → too many normal
+        // error pages, tiny API responses, etc.)
+        if self.status >= 400 && self.status < 500 && self.html.len() < 3_000 {
+            return true;
         }
         // Tiny bodies with script tags are also likely challenges
         if self.html.len() < 5_000 && self.html.contains("<script") {
             return true;
         }
         false
+    }
+
+    /// Check whether the page is ready for DOM extraction. Returns `true` when
+    /// the page has passed challenge resolution and contains meaningful content
+    /// (links, text, or forms). This replaces the need for a fixed
+    /// `time.sleep(8)` in browser_exec: callers can poll `is_ready()` instead
+    /// of guessing how long to wait.
+    pub fn is_ready(&self) -> bool {
+        if self.is_challenge_page() {
+            return false;
+        }
+        // Pages with meaningful content are ready even on non-200 statuses
+        // (e.g., a paginated 404 with real HTML, or a cached response).
+        let has_links = !self.links.is_empty();
+        let has_text = self.text.len() > 100;
+        let has_forms = !self.forms.is_empty();
+        has_links || has_text || has_forms
     }
 }
 
@@ -750,4 +776,112 @@ mod tests {
         assert_eq!(shallow.forms[0].fields.len(), 1);
         assert_eq!(shallow.forms[0].fields[0].name, "a");
     }
+
+    #[test]
+    fn test_is_challenge_page_tightened_thresholds() {
+        // Issue 3.2: is_challenge_page() was too aggressive on 4xx with body < 10KB.
+        // Normal error pages (e.g., small 404 API responses) should NOT trigger it.
+
+        // Status 503 + tiny body → still detected as challenge (Amazon CloudFront style)
+        let challenge = Page::from_html(
+            "<script>document.cookie='challenge=1'</script>".to_string(),
+            "http://example.com".to_string(),
+        );
+        let mut challenge_page = challenge;
+        challenge_page.status = 503u16;
+        assert!(challenge_page.is_challenge_page(), "503 + tiny body should be a challenge");
+
+        // Status 404 + large body (> 3KB) → NOT a challenge (normal API response)
+        let mut body = "<html><body>{\"error\": \"not_found\", \"message\": \"The requested resource was not found on this server.\"}".to_string();
+        while body.len() < 5_000 {
+            body.push_str(" This is padding text to ensure the body exceeds the 3KB threshold so normal API responses with meaningful content are not mistakenly classified as bot interstitials.");
+        }
+        let api_response = Page::from_html(body, "http://example.com/api".to_string());
+        let mut api_page = api_response;
+        api_page.status = 404u16;
+        assert!(api_page.html.len() > 3_000, "test setup: body must be > 3KB");
+        assert!(!api_page.is_challenge_page(),
+            "404 with body > 3KB should NOT be a challenge (issue 3.2 fix)");
+
+        // Status 404 + very tiny body (< 3KB) → detected as potential challenge
+        let tiny_404 = Page::from_html("<html><body>404</body></html>".to_string(), "http://x.com".to_string());
+        let mut tiny_page = tiny_404;
+        tiny_page.status = 404u16;
+        assert!(tiny_page.is_challenge_page(), "404 with very tiny body should be a challenge");
+
+        // Status 200 + links → NOT a challenge (real page)
+        let real_page = Page::from_html(
+            "<html><body><a href=\"/page1\">Link 1</a><a href=\"/page2\">Link 2</a></body></html>".to_string(),
+            "http://example.com".to_string(),
+        );
+        assert!(!real_page.is_challenge_page(), "Normal page with links should NOT be a challenge");
+
+        // Status 503 + large body (> 15KB) → NOT a challenge (actual content under 503)
+        let large_body = "<html><body>".to_string() + &"x".repeat(20_000) + "</body></html>";
+        let mut large_page = Page::from_html(large_body, "http://example.com".to_string());
+        large_page.status = 503u16;
+        assert!(!large_page.is_challenge_page(),
+            "503 with large body should NOT be a challenge (real content under error status)");
+    }
+
+    #[test]
+    fn test_is_ready() {
+        // Normal page → ready
+        let page = Page::from_html(
+            "<html><body><a href=\"/x\">Link</a><p>Some text content that is long enough to satisfy the threshold.</p></body></html>".to_string(),
+            "http://example.com".to_string(),
+        );
+        assert!(page.is_ready(), "Normal page should be ready");
+
+        // Challenge page → not ready
+        let mut challenge = Page::from_html(
+            "<script>document.cookie='x'</script>".to_string(),
+            "http://example.com".to_string(),
+        );
+        challenge.status = 503u16;
+        assert!(!challenge.is_ready(), "Challenge page should not be ready");
+
+        // Page with only minimal content → not ready (below thresholds)
+        let minimal = Page::from_html("<html><body>hi</body></html>".to_string(), "http://x.com".to_string());
+        assert!(!minimal.is_ready(), "Minimal page should not be ready");
+    }
+
+    #[test]
+    fn test_is_challenge_page_no_false_positives_on_normal_pages() {
+        // Regression: normal small pages should not trigger challenge detection.
+        // This is the core fix for issue 3.2 — any HTTP 4xx with body < 10KB
+        // was incorrectly flagged as a challenge before the threshold was tightened.
+
+        // Normal HTML page (under 10KB) → NOT a challenge for 200 status
+        let html = "<html><head><title>Small Page</title></head><body><p>This is a small but legitimate error response from an API, not a bot challenge interstitial.</p></body></html>";
+        let page = Page::from_html(html.to_string(), "http://example.com".to_string());
+        assert!(!page.is_challenge_page(),
+            "Normal 200 with body under 10KB should NOT be a challenge");
+
+        // Status 200 with small body (under 5KB) but no script → not a challenge
+        let small_html = "<html><body><p>Hello world</p></body></html>";
+        assert!(small_html.len() < 5_000);
+        let small_page = Page::from_html(small_html.to_string(), "http://example.com".to_string());
+        assert!(!small_page.is_challenge_page(),
+            "Normal 200 with small body and no script should NOT be a challenge");
+
+        // Status 404 + tiny body (< 3KB) → IS a challenge (very likely an interstitial)
+        let tiny_404 = Page::from_html("<html><body>Not Found</body></html>".to_string(), "http://x.com".to_string());
+        let mut tiny_page = tiny_404;
+        tiny_page.status = 404u16;
+        assert!(tiny_page.is_challenge_page(),
+            "404 with very tiny body should be a challenge");
+
+        // Status 403 + larger body (> 3KB) → NOT a challenge (normal access denied page)
+        let mut denied = "<html><body>{\"error\": \"access_denied\", \"message\": \"You do not have permission to access this resource.\"}".to_string();
+        while denied.len() < 5_000 {
+            denied.push_str(" Additional padding content ensures this normal error response exceeds the 3KB threshold so it is not mistakenly classified as a bot interstitial despite having an HTTP 403 status code.");
+        }
+        let mut denied_page = Page::from_html(denied, "http://x.com".to_string());
+        denied_page.status = 403u16;
+        assert!(denied_page.html.len() > 3_000, "test setup: body must be > 3KB");
+        assert!(!denied_page.is_challenge_page(),
+            "403 with body > 3KB should NOT be a challenge");
+    }
+
 }
