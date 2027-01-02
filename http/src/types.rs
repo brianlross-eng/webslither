@@ -194,7 +194,10 @@ impl Status {
     }
 
     pub fn is_redirect(&self) -> bool {
-        self.code == 301 || self.code == 302 || self.code == 303 || self.code == 307 || self.code == 308
+        // RFC 7231 §6.4: all 3xx codes are redirects. Explicit list covers
+        // the three that WebSlither follows (303 See Other, 305 Use Proxy,
+        // 306 Switch Proxy) plus the four already present.
+        matches!(self.code, 301 | 302 | 303 | 305 | 306 | 307 | 308)
     }
 }
 

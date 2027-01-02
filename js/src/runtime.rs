@@ -168,6 +168,7 @@ impl Value {
 }
 
 /// Runtime environment with scopes and builtins
+#[derive(Clone)]
 pub struct Runtime {
     pub scopes: Vec<HashMap<String, Value>>,
     pub cookies: HashMap<String, String>,
@@ -1038,7 +1039,12 @@ impl Runtime {
                 }
             }
             "JSON.stringify" => {
-                args.first().map(|a| Value::Str(value_to_json(a, 0))).unwrap_or(Value::Nil)
+                args.first()
+                    .map(|a| match value_to_json(a, 0) {
+                        Ok(s) => Value::Str(s),
+                        Err(_) => Value::Nil, // depth overflow: signal failure as nil
+                    })
+                    .unwrap_or(Value::Nil)
             }
             "eval" => {
                 if let Some(Value::Str(code)) = args.first() {
@@ -1674,7 +1680,7 @@ impl Default for Runtime {
 /// Serialize a Value to JSON (JSON.stringify).
 /// `depth` is internal-only: the sole entry point (call_native's
 /// "JSON.stringify" arm) passes 0; recursion increments it.
-fn value_to_json(v: &Value, depth: usize) -> String {
+fn value_to_json(v: &Value, depth: usize) -> Result<String, String> {
     // CodeQC round 7: JSON.stringify recursed unbounded on nested
     // Array/Object/SparseArray, so a deep value overflowed the worker
     // natively. Cap at MAX_JSON_DEPTH like parse_json does on the way in.
@@ -1684,19 +1690,19 @@ fn value_to_json(v: &Value, depth: usize) -> String {
     // native throw, and an uncaught cap surfaces as an engine error that
     // carries the RangeError name instead of a generic panic string.
     if depth > crate::interpreter::MAX_JSON_DEPTH {
-        panic!(
-            "RangeError: Maximum call stack size exceeded (JSON.stringify nesting exceeds {} levels)",
-            crate::interpreter::MAX_JSON_DEPTH
+        return Err(
+            "RangeError: Maximum call stack size exceeded (JSON.stringify nesting exceeds {} levels)"
+                .to_string(),
         );
     }
     match v {
-        Value::Nil => "null".to_string(),
-        Value::Bool(b) => b.to_string(),
+        Value::Nil => Ok("null".to_string()),
+        Value::Bool(b) => Ok(b.to_string()),
         Value::Num(n) => {
             if n.fract() == 0.0 && n.abs() < 1e15 {
-                format!("{}", *n as i64)
+                Ok(format!("{}", *n as i64))
             } else {
-                n.to_string()
+                Ok(n.to_string())
             }
         }
         Value::Str(s) => {
@@ -1713,11 +1719,14 @@ fn value_to_json(v: &Value, depth: usize) -> String {
                 }
             }
             out.push('"');
-            out
+            Ok(out)
         }
         Value::Array(arr) => {
-            let items: Vec<String> = arr.iter().map(|v| value_to_json(v, depth + 1)).collect();
-            format!("[{}]", items.join(","))
+            let mut items: Vec<String> = Vec::with_capacity(arr.len());
+            for v in arr {
+                items.push(value_to_json(v, depth + 1)?);
+            }
+            Ok(format!("[{}]", items.join(",")))
         }
         Value::SparseArray(pairs, _len) => {
             // Holes serialize as null, in index order.
@@ -1734,21 +1743,21 @@ fn value_to_json(v: &Value, depth: usize) -> String {
                     next += 1;
                 }
                 if !first { out.push(','); }
-                out.push_str(&value_to_json(v, depth + 1));
+                out.push_str(&value_to_json(v, depth + 1)?);
                 first = false;
                 next = *i + 1;
             }
             out.push(']');
-            out
+            Ok(out)
         }
         Value::Object(fields) => {
-            let items: Vec<String> = fields
-                .iter()
-                .map(|(k, v)| format!("\"{}\":{}", k, value_to_json(v, depth + 1)))
-                .collect();
-            format!("{{{}}}", items.join(","))
+            let mut items: Vec<String> = Vec::with_capacity(fields.len());
+            for (k, v) in fields {
+                items.push(format!("\"{}\":{}", k, value_to_json(v, depth + 1)?));
+            }
+            Ok(format!("{{{}}}", items.join(",")))
         }
-        _ => "null".to_string(),
+        _ => Ok("null".to_string()),
     }
 }
 

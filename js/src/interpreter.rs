@@ -168,6 +168,7 @@ enum LoopSignal {
     Continue,
 }
 
+#[derive(Clone)]
 pub struct Interpreter {
     runtime: Runtime,
     loop_limit: u32,

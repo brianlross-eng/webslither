@@ -15,7 +15,12 @@ use std::vec::Vec;
 /// (dom/src/lib.rs), flattening deeper elements; this is stricter.
 const MAX_EXTRACT_DEPTH: usize = 1000;
 
+/// Minimum extracted-text length for a page to be considered "ready."
+/// Values below this are likely loading states or tiny error responses.
+pub const MIN_READY_TEXT_LEN: usize = 100;
+
 /// A structured representation of a fetched web page
+#[derive(Clone)]
 pub struct Page {
     /// Raw HTML content
     pub html: String,
@@ -336,21 +341,28 @@ impl Page {
     /// with script tags). Returns `true` when the page likely needs JS resolution
     /// before the real content is available.
     pub fn is_challenge_page(&self) -> bool {
+        const LIMIT_503: usize = 15_000;
+        const LIMIT_4XX: usize = 3_000;
+        const LIMIT_SCRIPT_BODY: usize = 5_000;
+
         // Known challenge status codes — 503/202 are strong indicators of
         // bot-interstitials (CloudFront, AWS WAF, etc.). Tightened threshold:
         // real pages under these statuses are typically < 5 KB (pure JS
         // interstitial). Normal 4xx pages (404, 403) use a tighter cap to
         // avoid false positives on legitimate small error pages.
         if self.status == 503 || self.status == 202 {
-            return self.html.len() < 15_000;
+            return self.html.len() < LIMIT_503;
         }
         // Narrower 4xx trigger: body < 3 KB (was 10 KB → too many normal
         // error pages, tiny API responses, etc.)
-        if self.status >= 400 && self.status < 500 && self.html.len() < 3_000 {
+        if self.status >= 400 && self.status < 500 && self.html.len() < LIMIT_4XX {
             return true;
         }
-        // Tiny bodies with script tags are also likely challenges
-        if self.html.len() < 5_000 && self.html.contains("<script") {
+        // Tiny bodies with script tags are also likely challenges.
+        // Check case-insensitively and exclude false positives like `<scripting>`
+        // or attribute values (class="noscript") by requiring `<script` to be
+        // followed by whitespace or `>`.
+        if self.html.len() < LIMIT_SCRIPT_BODY && has_script_tag(&self.html) {
             return true;
         }
         false
@@ -368,7 +380,7 @@ impl Page {
         // Pages with meaningful content are ready even on non-200 statuses
         // (e.g., a paginated 404 with real HTML, or a cached response).
         let has_links = !self.links.is_empty();
-        let has_text = self.text.len() > 100;
+        let has_text = self.text.len() > MIN_READY_TEXT_LEN;
         let has_forms = !self.forms.is_empty();
         has_links || has_text || has_forms
     }
@@ -391,7 +403,35 @@ fn parse_and_extract(html: &str, base_url: &str) -> (DomNode, String, Option<Str
 /// Structured text content (re-exported from dom::text for convenience)
 pub type StructuredText = TextResult;
 
+/// Check whether HTML contains an actual `<script>` tag (not just the
+/// substring inside words like `<scripting>` or attribute values).
+/// Case-insensitive per HTML spec: accepts `<SCRIPT`, `<Script>`, etc.
+/// Requires that `<script` is followed by whitespace or `>` to exclude
+/// false positives on tags like `<scripting>`.
+fn has_script_tag(html: &str) -> bool {
+    let lower = html.to_lowercase();
+    // Walk through every occurrence of "<script" and check what follows.
+    // A match requires the next character (if any) to be whitespace, '>', or
+    // end-of-string — this excludes <scripting>, class="noscript", etc.
+    let bytes = lower.as_bytes();
+    let script_len = b"<script".len(); // 7
+    let mut i = 0;
+    while i + script_len <= bytes.len() {
+        if bytes[i] == b'<' && &bytes[i..i + script_len] == b"<script" {
+            let next = i + script_len;
+            return if next >= bytes.len() {
+                true // end of string
+            } else {
+                matches!(bytes[next], b' ' | b'\t' | b'\n' | b'\r' | b'>')
+            };
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Link information
+#[derive(Clone)]
 pub struct LinkInfo {
     pub href: String,
     pub text: String,
@@ -417,6 +457,7 @@ pub struct FieldInfo {
 }
 
 /// Cookie information
+#[derive(Clone)]
 pub struct CookieInfo {
     pub name: String,
     pub value: String,
@@ -882,6 +923,31 @@ mod tests {
         assert!(denied_page.html.len() > 3_000, "test setup: body must be > 3KB");
         assert!(!denied_page.is_challenge_page(),
             "403 with body > 3KB should NOT be a challenge");
+    }
+
+    #[test]
+    fn test_has_script_tag_case_insensitive_and_no_false_positives() {
+        // Case-insensitive: all these should match
+        assert!(has_script_tag("<SCRIPT>alert(1)</SCRIPT>"));
+        assert!(has_script_tag("<Script src='x.js'>"));
+        assert!(has_script_tag("<script>document.cookie</script>"));
+        // Should NOT match: <scripting>, class="noscript", etc.
+        assert!(!has_script_tag("<!-- <scripting language=\"js\"> -->"));
+        assert!(!has_script_tag("class=\"noscript\""));
+        assert!(!has_script_tag("<scriptable>"));
+    }
+
+    #[test]
+    fn test_is_challenge_page_detects_uppercase_script() {
+        // Regression: the old is_challenge_page used self.html.contains("<script")
+        // which missed <SCRIPT> and other case variants. has_script_tag fixes this.
+        let mut page = Page::from_html(
+            "<SCRIPT>document.cookie='challenge=1'</SCRIPT>".to_string(),
+            "http://example.com".to_string(),
+        );
+        page.status = 200u16;
+        assert!(page.is_challenge_page(),
+            "<SCRIPT> (uppercase) in tiny body should be detected as challenge");
     }
 
 }

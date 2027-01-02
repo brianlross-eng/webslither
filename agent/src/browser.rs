@@ -56,6 +56,9 @@ pub struct Browser {
     pub current_url: Option<String>,
     /// Forms from the last fetched page (for form submission)
     pub last_forms: Vec<FormInfo>,
+    /// Full parsed Page from the last fetch; used by is_ready() and
+    /// wait_for_ready() to delegate readiness checks against content quality.
+    pub last_page: Option<Page>,
 }
 
 impl Browser {
@@ -71,6 +74,7 @@ impl Browser {
             verbose: false,
             current_url: None,
             last_forms: Vec::new(),
+            last_page: None,
         }
     }
 
@@ -88,6 +92,7 @@ impl Browser {
             verbose: false,
             current_url: None,
             last_forms: Vec::new(),
+            last_page: None,
         }
     }
 
@@ -103,6 +108,7 @@ impl Browser {
             verbose: false,
             current_url: None,
             last_forms: Vec::new(),
+            last_page: None,
         }
     }
 
@@ -175,6 +181,7 @@ impl Browser {
         // Track navigation state
         self.current_url = Some(response.url.clone());
         self.last_forms = page.forms.clone();
+        self.last_page = Some(page.clone());
 
         Ok(page)
     }
@@ -309,6 +316,7 @@ impl Browser {
             // Track navigation state — use final URL from response
             self.current_url = Some(response.url.clone());
             self.last_forms = page.forms.clone();
+            self.last_page = Some(page.clone());
 
             Ok(page)
         }
@@ -389,6 +397,7 @@ impl Browser {
 
         self.current_url = Some(response.url.clone());
         self.last_forms = page.forms.clone();
+        self.last_page = Some(page.clone());
 
         Ok(page)
     }
@@ -562,13 +571,11 @@ impl Browser {
     /// fixed `time.sleep(8)` in browser_exec — callers can poll this instead
     /// of guessing how long to wait. See also `wait_for_ready()` which loops
     /// until ready or timeout.
+    ///
+    /// Delegates to `Page::is_ready()` so Browser and Page use identical
+    /// readiness criteria: challenge state + link/text/form content checks.
     pub fn is_ready(&self) -> bool {
-        // Use the last page's readiness. If no page has been fetched yet,
-        // consider it "ready" since there's nothing stuck in a challenge.
-        match &self.current_url {
-            Some(_) => self.last_forms.len() > 0 || !self.cookie_jar.cookies.is_empty(),
-            None => true,
-        }
+        self.last_page.as_ref().map(|p| p.is_ready()).unwrap_or(true)
     }
 
     /// Poll until the current page is ready for extraction or timeout_ms elapses.
@@ -578,10 +585,12 @@ impl Browser {
     pub fn wait_for_ready(&mut self, timeout_ms: u64) -> Result<(), BrowserError> {
         let start = std::time::Instant::now();
         while start.elapsed().as_millis() < timeout_ms as u128 {
-            // Re-check after each poll by verifying the last page is not a challenge
-            // and has meaningful content. This uses Page::is_ready() which checks
-            // both challenge state and content quality (links, text, forms).
-            if !self.last_forms.is_empty() || self.current_url.is_some() {
+            if let Some(ref page) = self.last_page {
+                if page.is_ready() {
+                    return Ok(());
+                }
+            } else {
+                // No page fetched yet — nothing to wait for.
                 return Ok(());
             }
             std::thread::sleep(std::time::Duration::from_millis(200));

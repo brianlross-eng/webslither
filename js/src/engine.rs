@@ -18,6 +18,7 @@ pub enum JsResult {
 }
 
 /// QuickJS engine interface (now with real interpreter)
+#[derive(Clone)]
 pub struct JsEngine {
     interpreter: Option<Interpreter>,
     /// Number of evaluations before triggering GC (unused — stub).
